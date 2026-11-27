@@ -1,6 +1,8 @@
 use anyhow::Result;
 
 mod save_versions;
+#[cfg(test)]
+mod slot_tests;
 
 use crate::runtime::globals::{
     SaveSlotState, SyscomFallbackDialogKind, SyscomFallbackDialogState, SyscomPendingProc,
@@ -714,6 +716,14 @@ pub fn menu_save_slot(ctx: &mut CommandContext, quick: bool, idx: usize) {
     let Some((kind, idx)) = resolve_script_save_slot(ctx, quick, raw) else {
         return;
     };
+    let path = original_save::save_file_path_with_counts(
+        &ctx.project_dir,
+        configured_save_count(ctx, false),
+        configured_save_count(ctx, true),
+        kind,
+        idx,
+    );
+    trace_save_load_event(ctx, "menu_save_slot", quick, idx, Some(&path));
     // SAVEPOINT owns the body and metadata. Only resolve the destination here.
     ctx.request_runtime_save(runtime_save_kind(kind), idx);
 }
@@ -723,6 +733,14 @@ pub fn menu_load_slot(ctx: &mut CommandContext, quick: bool, idx: usize) {
     let Some((kind, idx)) = resolve_script_save_slot(ctx, quick, raw) else {
         return;
     };
+    let path = original_save::save_file_path_with_counts(
+        &ctx.project_dir,
+        configured_save_count(ctx, false),
+        configured_save_count(ctx, true),
+        kind,
+        idx,
+    );
+    trace_save_load_event(ctx, "menu_load_slot", quick, idx, Some(&path));
     load_save_slot(ctx, kind, idx);
     ctx.request_runtime_load(runtime_save_kind(kind), idx);
 }
@@ -787,7 +805,7 @@ fn local_save_available(ctx: &CommandContext) -> bool {
 /// tnm_syscom_end_game calls tnm_syscom_end_save(false, false) before the wipe;
 /// declining the exit warning must never reach this operation.
 pub(crate) fn request_end_save(ctx: &mut CommandContext) -> bool {
-    if !local_save_available(ctx) {
+    if configured_end_save_count(ctx) == 0 || !local_save_available(ctx) {
         return false;
     }
     prepare_runtime_save_thumb_capture_with_priority(ctx, CAPTURE_PRIOR_END);
@@ -796,35 +814,16 @@ pub(crate) fn request_end_save(ctx: &mut CommandContext) -> bool {
 }
 
 fn local_save_file_exists(ctx: &CommandContext, kind: SaveKind, idx: usize) -> bool {
-    let path = original_save::save_file_path_with_counts(
-        &ctx.project_dir,
-        configured_save_count(ctx, false),
-        configured_save_count(ctx, true),
-        kind,
-        idx,
-    );
-    original_save::read_slot_from_path(&path)
+    save_layout(ctx)
+        .file_no(kind, idx)
+        .map(|no| original_save::save_file_path_for_no(&ctx.project_dir, no))
+        .and_then(|path| original_save::read_slot_from_path(&path))
         .map(|slot| slot.exist)
         .unwrap_or(false)
 }
 
 pub(crate) fn save_dir(project_dir: &Path) -> PathBuf {
     original_save::save_dir(project_dir)
-}
-
-fn slot_path_with_counts(
-    project_dir: &Path,
-    quick: bool,
-    idx: usize,
-    save_cnt: usize,
-    quick_cnt: usize,
-) -> PathBuf {
-    let kind = if quick {
-        SaveKind::Quick
-    } else {
-        SaveKind::Normal
-    };
-    original_save::save_file_path_with_counts(project_dir, save_cnt, quick_cnt, kind, idx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1009,15 +1008,7 @@ pub(crate) fn capture_for_local_save(
     width: u32,
     height: u32,
 ) -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let capture_time = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(v) => v.as_secs().min(i64::MAX as u64) as i64,
-        Err(err) => {
-            log::error!("GLOBAL.CAPTURE_FOR_LOCAL_SAVE cannot obtain UNIX time: {err}");
-            return 0;
-        }
-    };
+    let capture_time = crate::platform_time::unix_time_secs().min(i64::MAX as u64) as i64;
     let resized = resize_rgba(img, width.max(1), height.max(1));
     let path = original_save::save_dir(&ctx.project_dir).join(format!("{capture_time}.png"));
     if let Err(err) = write_rgba_png_opaque(&path, &resized) {
@@ -1889,20 +1880,12 @@ pub fn load_global_save(ctx: &mut CommandContext) -> Result<()> {
     Ok(())
 }
 
-fn ensure_slot_loaded_with_counts(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    slots: &mut Vec<SaveSlotState>,
-    idx: usize,
-) {
-    let kind = if quick {
-        SaveKind::Quick
-    } else {
-        SaveKind::Normal
-    };
-    ensure_kind_slot_loaded(project_dir, kind, save_cnt, quick_cnt, slots, idx);
+fn save_layout(ctx: &CommandContext) -> original_save::SaveSlotLayout {
+    original_save::SaveSlotLayout::from_config(ctx.tables.gameexe.as_ref())
+}
+
+fn script_slot_no(ctx: &CommandContext, quick: bool, raw_idx: i64) -> Option<usize> {
+    save_layout(ctx).script_file_no(quick, raw_idx)
 }
 
 fn ensure_kind_slot_loaded(
@@ -1927,31 +1910,23 @@ fn ensure_kind_slot_loaded(
     let path =
         original_save::save_file_path_with_counts(project_dir, save_cnt, quick_cnt, kind, idx);
     if save_load_trace_enabled() {
-        let before_exist = slots.get(idx).map(|s| s.exist).unwrap_or(false);
         eprintln!(
-            "[SG_SAVELOAD_TRACE][SYSCOM] ensure_slot_loaded kind={:?} idx={} path={} file_exists={} cached_exist={}",
+            "[SG_SAVELOAD_TRACE][SYSCOM] ensure_slot_loaded kind={:?} idx={} path={} file_exists={}",
             kind,
             idx,
             path.display(),
-            crate::resource::game_file_exists(&path),
-            before_exist
+            crate::resource::game_file_exists(&path)
         );
     }
+    *ensure_slot(slots, idx) = read_slot(&path).unwrap_or_else(|| SaveSlotState {
+        header_cache_valid: true,
+        ..Default::default()
+    });
+}
 
-    let next = match read_slot(&path) {
-        Some(slot) => slot,
-        None => {
-            // Mirrors C_tnm_save_cache::data_none_flag: a missing/invalid save
-            // is cached as absent instead of being probed again by every
-            // GET_SAVE_* command in LOAD_SCENE.
-
-            SaveSlotState {
-                header_cache_valid: true,
-                ..Default::default()
-            }
-        }
-    };
-    *ensure_slot(slots, idx) = next;
+fn cached_save_slot(ctx: &mut CommandContext, quick: bool, raw_idx: i64) -> Option<&SaveSlotState> {
+    let (kind, idx) = resolve_script_save_slot(ctx, quick, raw_idx)?;
+    Some(load_save_slot(ctx, kind, idx))
 }
 
 pub(crate) fn read_save_flag_values(
@@ -2001,67 +1976,37 @@ pub(crate) fn write_save_flag_values(
     true
 }
 
-fn sync_slots_from_disk_with_counts(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    slots: &mut Vec<SaveSlotState>,
-    count: usize,
-) {
-    if slots.len() < count {
-        slots.resize_with(count, SaveSlotState::default);
+fn set_save_comment(ctx: &mut CommandContext, quick: bool, raw_idx: i64, comment: &str) {
+    let Some((kind, idx)) = resolve_script_save_slot(ctx, quick, raw_idx) else {
+        return;
+    };
+    let slot = load_save_slot(ctx, kind, idx);
+    if !slot.exist {
+        return;
     }
-    for idx in 0..count {
-        ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, idx);
-    }
+    slot.comment = comment.to_owned();
+    persist_save_slot(ctx, kind, idx);
 }
 
 pub(crate) fn sync_save_slots_from_disk(ctx: &mut CommandContext, quick: bool) {
-    if save_load_trace_enabled() {
-        eprintln!(
-            "[SG_SAVELOAD_TRACE][SYSCOM] sync_save_slots_from_disk kind={}",
-            if quick { "quick" } else { "normal" }
-        );
-    }
-    let project_dir = ctx.project_dir.clone();
-    let save_cnt = configured_save_count(ctx, false);
+    let normal = configured_save_count(ctx, false);
     let quick_cnt = configured_save_count(ctx, true);
+    let end_cnt = configured_end_save_count(ctx);
     if quick {
-        sync_slots_from_disk_with_counts(
-            &project_dir,
-            true,
-            save_cnt,
-            quick_cnt,
-            &mut ctx.globals.syscom.quick_save_slots,
-            quick_cnt,
-        );
+        for idx in 0..quick_cnt {
+            load_save_slot(ctx, SaveKind::Quick, idx);
+        }
     } else {
-        sync_slots_from_disk_with_counts(
-            &project_dir,
-            false,
-            save_cnt,
-            quick_cnt,
-            &mut ctx.globals.syscom.save_slots,
-            save_cnt,
-        );
+        for idx in 0..normal {
+            load_save_slot(ctx, SaveKind::Normal, idx);
+        }
+        for idx in 0..quick_cnt {
+            load_save_slot(ctx, SaveKind::Quick, idx);
+        }
+        for idx in 0..end_cnt {
+            load_save_slot(ctx, SaveKind::End, idx);
+        }
     }
-}
-
-fn persist_slot_with_counts(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    slots: &mut [SaveSlotState],
-    idx: usize,
-) {
-    let kind = if quick {
-        SaveKind::Quick
-    } else {
-        SaveKind::Normal
-    };
-    persist_kind_slot(project_dir, kind, save_cnt, quick_cnt, slots, idx);
 }
 
 fn persist_kind_slot(
@@ -2105,49 +2050,25 @@ fn persist_kind_slot(
     }
 }
 
-fn slot_thumb_save_no(save_cnt: usize, quick_cnt: usize, quick: bool, idx: usize) -> usize {
-    let kind = if quick {
-        SaveKind::Quick
-    } else {
-        SaveKind::Normal
-    };
-    original_save::original_save_no(save_cnt, quick_cnt, kind, idx)
-}
-
-fn remove_thumb_file(
-    project_dir: &Path,
-    save_cnt: usize,
-    quick_cnt: usize,
-    quick: bool,
-    config: SaveThumbConfig,
-    idx: usize,
-) {
+fn remove_thumb_file(project_dir: &Path, config: SaveThumbConfig, idx: usize) {
     if !config.enabled {
         return;
     }
-    let save_no = slot_thumb_save_no(save_cnt, quick_cnt, quick, idx);
+    let save_no = idx;
     remove_game_file(&thumb_path_for_no_with_config(project_dir, config, save_no));
 }
 
-fn copy_thumb_file(
-    project_dir: &Path,
-    save_cnt: usize,
-    quick_cnt: usize,
-    quick: bool,
-    config: SaveThumbConfig,
-    src: usize,
-    dst: usize,
-) {
+fn copy_thumb_file(project_dir: &Path, config: SaveThumbConfig, src: usize, dst: usize) {
     if !config.enabled {
         return;
     }
-    let src_no = slot_thumb_save_no(save_cnt, quick_cnt, quick, src);
-    let dst_no = slot_thumb_save_no(save_cnt, quick_cnt, quick, dst);
+    let src_no = src;
+    let dst_no = dst;
     let src_path = thumb_path_for_no_with_config(project_dir, config, src_no);
     let dst_path = thumb_path_for_no_with_config(project_dir, config, dst_no);
     if let Some(src_path) = crate::resource::resolve_game_file(&src_path).ok().flatten() {
         if let Some(parent) = dst_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::resource::create_dir_all(parent);
         }
         copy_game_file(&src_path, &dst_path);
     } else {
@@ -2155,20 +2076,12 @@ fn copy_thumb_file(
     }
 }
 
-fn swap_thumb_file(
-    project_dir: &Path,
-    save_cnt: usize,
-    quick_cnt: usize,
-    quick: bool,
-    config: SaveThumbConfig,
-    a: usize,
-    b: usize,
-) {
+fn swap_thumb_file(project_dir: &Path, config: SaveThumbConfig, a: usize, b: usize) {
     if !config.enabled || a == b {
         return;
     }
-    let a_no = slot_thumb_save_no(save_cnt, quick_cnt, quick, a);
-    let b_no = slot_thumb_save_no(save_cnt, quick_cnt, quick, b);
+    let a_no = a;
+    let b_no = b;
     let pa = thumb_path_for_no_with_config(project_dir, config, a_no);
     let pb = thumb_path_for_no_with_config(project_dir, config, b_no);
     let tmp = pa.with_extension(format!(
@@ -2184,7 +2097,7 @@ fn swap_thumb_file(
     }
     if let Some(existing) = pb_existing.as_ref() {
         if let Some(parent) = pa.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::resource::create_dir_all(parent);
         }
         rename_game_file(existing, &pa);
     } else {
@@ -2192,7 +2105,7 @@ fn swap_thumb_file(
     }
     if a_exists {
         if let Some(parent) = pb.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::resource::create_dir_all(parent);
         }
         rename_game_file(&tmp, &pb);
     } else {
@@ -2201,19 +2114,12 @@ fn swap_thumb_file(
     remove_game_file(&tmp);
 }
 
-fn copy_save_file(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    src: usize,
-    dst: usize,
-) {
-    let src_path = slot_path_with_counts(project_dir, quick, src, save_cnt, quick_cnt);
-    let dst_path = slot_path_with_counts(project_dir, quick, dst, save_cnt, quick_cnt);
+fn copy_save_file(project_dir: &Path, src: usize, dst: usize) {
+    let src_path = original_save::save_file_path_for_no(project_dir, src);
+    let dst_path = original_save::save_file_path_for_no(project_dir, dst);
     if let Some(src_path) = crate::resource::resolve_game_file(&src_path).ok().flatten() {
         if let Some(parent) = dst_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::resource::create_dir_all(parent);
         }
         copy_game_file(&src_path, &dst_path);
     } else {
@@ -2221,19 +2127,12 @@ fn copy_save_file(
     }
 }
 
-fn swap_save_file(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    a: usize,
-    b: usize,
-) {
+fn swap_save_file(project_dir: &Path, a: usize, b: usize) {
     if a == b {
         return;
     }
-    let pa = slot_path_with_counts(project_dir, quick, a, save_cnt, quick_cnt);
-    let pb = slot_path_with_counts(project_dir, quick, b, save_cnt, quick_cnt);
+    let pa = original_save::save_file_path_for_no(project_dir, a);
+    let pb = original_save::save_file_path_for_no(project_dir, b);
     let tmp = pa.with_extension("sav.swap");
     let pa_existing = crate::resource::resolve_game_file(&pa).ok().flatten();
     let pb_existing = crate::resource::resolve_game_file(&pb).ok().flatten();
@@ -2244,7 +2143,7 @@ fn swap_save_file(
     }
     if let Some(existing) = pb_existing.as_ref() {
         if let Some(parent) = pa.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::resource::create_dir_all(parent);
         }
         rename_game_file(existing, &pa);
     } else {
@@ -2252,92 +2151,13 @@ fn swap_save_file(
     }
     if a_exists {
         if let Some(parent) = pb.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::resource::create_dir_all(parent);
         }
         rename_game_file(&tmp, &pb);
     } else {
         remove_game_file(&pb);
     }
     remove_game_file(&tmp);
-}
-
-fn copy_slot(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    thumb_config: SaveThumbConfig,
-    slots: &mut Vec<SaveSlotState>,
-    src: usize,
-    dst: usize,
-) -> bool {
-    ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, src);
-    let Some(src_slot) = slots.get(src).cloned() else {
-        return false;
-    };
-    if !src_slot.exist {
-        return false;
-    }
-    *ensure_slot(slots, dst) = src_slot;
-    copy_save_file(project_dir, quick, save_cnt, quick_cnt, src, dst);
-    copy_thumb_file(
-        project_dir,
-        save_cnt,
-        quick_cnt,
-        quick,
-        thumb_config,
-        src,
-        dst,
-    );
-    true
-}
-
-fn change_slot(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    thumb_config: SaveThumbConfig,
-    slots: &mut Vec<SaveSlotState>,
-    a: usize,
-    b: usize,
-) -> bool {
-    ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, a);
-    ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, b);
-    let max_idx = a.max(b);
-    if slots.len() <= max_idx {
-        slots.resize_with(max_idx + 1, SaveSlotState::default);
-    }
-    slots.swap(a, b);
-    swap_save_file(project_dir, quick, save_cnt, quick_cnt, a, b);
-    swap_thumb_file(project_dir, save_cnt, quick_cnt, quick, thumb_config, a, b);
-    true
-}
-
-fn delete_slot(
-    project_dir: &Path,
-    quick: bool,
-    save_cnt: usize,
-    quick_cnt: usize,
-    thumb_config: SaveThumbConfig,
-    slots: &mut Vec<SaveSlotState>,
-    idx: usize,
-) -> bool {
-    ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, idx);
-    let existed = slots.get(idx).map(|s| s.exist).unwrap_or(false);
-    let mut deleted = SaveSlotState {
-        header_cache_valid: true,
-        ..Default::default()
-    };
-    // tnm_delete_save_file() clears the cache, then the next existence check
-    // observes the missing file. We already know the deletion result here, so
-    // retain the equivalent negative-cache state directly.
-
-    *ensure_slot(slots, idx) = deleted;
-    let path = slot_path_with_counts(project_dir, quick, idx, save_cnt, quick_cnt);
-    remove_game_file(&path);
-    remove_thumb_file(project_dir, save_cnt, quick_cnt, quick, thumb_config, idx);
-    existed
 }
 
 fn capture_flags_path(image_path: &Path) -> PathBuf {
@@ -2403,10 +2223,10 @@ fn save_capture_flags_sidecar(ctx: &CommandContext, image_path: &Path, params: &
         }
     }
     if let Some(parent) = image_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        let _ = crate::resource::create_dir_all(parent);
     }
     let sidecar = capture_flags_path(image_path);
-    if fs::write(&sidecar, out).is_ok() {
+    if crate::resource::write_file_bytes(&sidecar, out).is_ok() {
         mark_game_file_written(&sidecar);
     }
 }
@@ -2511,7 +2331,7 @@ fn write_msg_back(ctx: &CommandContext) {
         }
         out.push('\n');
     }
-    if std::fs::write(&path, out).is_ok() {
+    if crate::resource::write_file_bytes(&path, out).is_ok() {
         mark_game_file_written(&path);
     }
 }
@@ -2548,18 +2368,12 @@ fn open_msg_back_proc(ctx: &mut CommandContext) -> bool {
 }
 
 fn configured_save_count(ctx: &CommandContext, quick: bool) -> usize {
-    let keys: [&str; 2] = if quick {
-        ["#QUICK_SAVE.CNT", "QUICK_SAVE.CNT"]
+    let layout = save_layout(ctx);
+    if quick {
+        layout.quick_count
     } else {
-        ["#SAVE.CNT", "SAVE.CNT"]
-    };
-    let default_count = if quick { 3 } else { 10 };
-    ctx.tables
-        .gameexe
-        .as_ref()
-        .and_then(|cfg| keys.iter().find_map(|key| cfg.get_usize(key)))
-        .unwrap_or(default_count)
-        .min(10000)
+        layout.normal_count
+    }
 }
 
 // General SAVE/LOAD and GET_SAVE_* use absolute file numbers in C++
@@ -2569,7 +2383,11 @@ fn configured_end_save_count(ctx: &CommandContext) -> usize {
     ctx.tables
         .gameexe
         .as_ref()
-        .and_then(|cfg| cfg.get_usize("END_SAVE.CNT"))
+        .and_then(|cfg| {
+            ["#END_SAVE.CNT", "END_SAVE.CNT"]
+                .iter()
+                .find_map(|key| cfg.get_usize(key))
+        })
         .unwrap_or(1)
         .min(10000)
 }
@@ -2646,6 +2464,12 @@ fn invalidate_save_slot(ctx: &mut CommandContext, kind: SaveKind, idx: usize) {
     }
 }
 
+pub(crate) fn invalidate_physical_save_slot(ctx: &mut CommandContext, no: usize) {
+    if let Some((kind, idx)) = resolve_save_no(ctx, no as i64) {
+        invalidate_save_slot(ctx, kind, idx);
+    }
+}
+
 // File operations take absolute numbers too. Use the physical paths directly,
 // then invalidate the owning family instead of creating a second header cache.
 fn copy_or_change_save_no(ctx: &mut CommandContext, src: i64, dst: i64, swap: bool) -> bool {
@@ -2661,46 +2485,14 @@ fn copy_or_change_save_no(ctx: &mut CommandContext, src: i64, dst: i64, swap: bo
     if src == dst {
         return true;
     }
-    let normal = configured_save_count(ctx, false);
-    let quick = configured_save_count(ctx, true);
     let config = save_thumb_config(ctx);
     if swap {
-        swap_save_file(
-            &ctx.project_dir,
-            false,
-            normal,
-            quick,
-            src as usize,
-            dst as usize,
-        );
-        swap_thumb_file(
-            &ctx.project_dir,
-            normal,
-            quick,
-            false,
-            config,
-            src as usize,
-            dst as usize,
-        );
+        swap_save_file(&ctx.project_dir, src as usize, dst as usize);
+        swap_thumb_file(&ctx.project_dir, config, src as usize, dst as usize);
         invalidate_save_slot(ctx, src_kind, src_idx);
     } else {
-        copy_save_file(
-            &ctx.project_dir,
-            false,
-            normal,
-            quick,
-            src as usize,
-            dst as usize,
-        );
-        copy_thumb_file(
-            &ctx.project_dir,
-            normal,
-            quick,
-            false,
-            config,
-            src as usize,
-            dst as usize,
-        );
+        copy_save_file(&ctx.project_dir, src as usize, dst as usize);
+        copy_thumb_file(&ctx.project_dir, config, src as usize, dst as usize);
     }
     invalidate_save_slot(ctx, dst_kind, dst_idx);
     true
@@ -2711,14 +2503,12 @@ fn delete_save_no(ctx: &mut CommandContext, raw: i64) -> bool {
         return false;
     };
     let existed = load_save_slot(ctx, kind, idx).exist;
-    let normal = configured_save_count(ctx, false);
-    let quick = configured_save_count(ctx, true);
     let config = save_thumb_config(ctx);
     remove_game_file(&original_save::save_file_path_for_no(
         &ctx.project_dir,
         raw as usize,
     ));
-    remove_thumb_file(&ctx.project_dir, normal, quick, false, config, raw as usize);
+    remove_thumb_file(&ctx.project_dir, config, raw as usize);
     invalidate_save_slot(ctx, kind, idx);
     existed
 }
@@ -4182,17 +3972,17 @@ fn join_game_path(base: &Path, raw: &str) -> PathBuf {
 }
 
 fn remove_game_file(path: &Path) {
-    let _ = fs::remove_file(path);
+    let _ = crate::resource::remove_file(path);
     crate::resource::invalidate_game_path_cache(path);
 }
 
 fn copy_game_file(src: &Path, dst: &Path) {
-    let _ = fs::copy(src, dst);
+    let _ = crate::resource::copy_file(src, dst);
     crate::resource::invalidate_game_path_cache(dst);
 }
 
 fn rename_game_file(src: &Path, dst: &Path) {
-    let _ = fs::rename(src, dst);
+    let _ = crate::resource::rename_file(src, dst);
     crate::resource::invalidate_game_path_cache(src);
     crate::resource::invalidate_game_path_cache(dst);
 }
@@ -4217,12 +4007,14 @@ fn opaque_rgba(img: &RgbaImage) -> RgbaImage {
 
 fn write_rgba_png(path: &Path, img: &RgbaImage) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::resource::create_dir_all(parent)?;
     }
     let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
         anyhow::bail!("invalid rgba buffer for {}x{} image", img.width, img.height);
     };
-    buf.save(path)?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buf).write_to(&mut encoded, image::ImageOutputFormat::Png)?;
+    crate::resource::write_file_bytes(path, encoded.into_inner())?;
     mark_game_file_written(path);
     Ok(())
 }
@@ -4246,7 +4038,7 @@ fn push_i32_le(out: &mut Vec<u8>, value: i32) {
 
 fn write_rgba_bmp_top_down(path: &Path, img: &RgbaImage) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::resource::create_dir_all(parent)?;
     }
     let width = img.width;
     let height = img.height;
@@ -4281,7 +4073,7 @@ fn write_rgba_bmp_top_down(path: &Path, img: &RgbaImage) -> Result<()> {
         out.push(px[0]);
         out.push(px[3]);
     }
-    fs::write(path, out)?;
+    crate::resource::write_file_bytes(path, out)?;
     mark_game_file_written(path);
     Ok(())
 }
@@ -4760,86 +4552,41 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.globals.syscom.last_menu_call = CALL_LOAD_MENU;
             return Ok(true);
         }
-        SAVE => {
+        SAVE | QUICK_SAVE => {
+            let quick = op == QUICK_SAVE;
             let raw = p_i64(params, 0);
-            let address = resolve_save_no(ctx, raw);
+            let address = resolve_script_save_slot(ctx, quick, raw);
             let idx = usize::try_from(raw).unwrap_or(usize::MAX);
-            let warning = p_bool(params, 1);
             let ok = address.is_some() && local_save_available(ctx);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::Save,
-                    idx,
-                    warning,
-                    true,
-                )
-                && ok
-            {
-                menu_save_slot(ctx, false, idx);
+            let pending = if quick {
+                SyscomPendingProcKind::QuickSave
+            } else {
+                SyscomPendingProcKind::Save
+            };
+            if ok && !request_confirmed_save_or_load(ctx, pending, idx, p_bool(params, 1), true) {
+                menu_save_slot(ctx, quick, idx);
             }
-            ctx.globals.syscom.last_menu_call = SAVE;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
+            ctx.globals.syscom.last_menu_call = op;
+            ctx.push(Value::Int(i64::from(ok)));
             return Ok(true);
         }
-        LOAD => {
+        LOAD | QUICK_LOAD => {
+            let quick = op == QUICK_LOAD;
             let raw = p_i64(params, 0);
-            let address = resolve_save_no(ctx, raw);
+            let address = resolve_script_save_slot(ctx, quick, raw);
             let idx = usize::try_from(raw).unwrap_or(usize::MAX);
-            let warning = p_bool(params, 1);
+            let pending = if quick {
+                SyscomPendingProcKind::QuickLoad
+            } else {
+                SyscomPendingProcKind::Load
+            };
             let ok = address
                 .map(|(kind, index)| local_save_file_exists(ctx, kind, index))
                 .unwrap_or(false);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::Load,
-                    idx,
-                    warning,
-                    false,
-                )
-            {
-                menu_load_slot(ctx, false, idx);
+            if ok && !request_confirmed_save_or_load(ctx, pending, idx, p_bool(params, 1), false) {
+                menu_load_slot(ctx, quick, idx);
             }
-            ctx.globals.syscom.last_menu_call = LOAD;
-        }
-        QUICK_SAVE => {
-            let idx = p_i64(params, 0).max(0) as usize;
-            let warning = p_bool(params, 1);
-            let ok = idx < configured_save_count(ctx, true) && local_save_available(ctx);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::QuickSave,
-                    idx,
-                    warning,
-                    true,
-                )
-                && ok
-            {
-                menu_save_slot(ctx, true, idx);
-            }
-            ctx.globals.syscom.last_menu_call = QUICK_SAVE;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
-            return Ok(true);
-        }
-        QUICK_LOAD => {
-            let idx = p_i64(params, 0).max(0) as usize;
-            let warning = p_bool(params, 1);
-            let ok = idx < configured_save_count(ctx, true)
-                && local_save_file_exists(ctx, SaveKind::Quick, idx);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::QuickLoad,
-                    idx,
-                    warning,
-                    false,
-                )
-            {
-                menu_load_slot(ctx, true, idx);
-            }
-            ctx.globals.syscom.last_menu_call = QUICK_LOAD;
+            ctx.globals.syscom.last_menu_call = op;
         }
         END_SAVE => {
             // C++ `END_SAVE(warning, se_play)` always targets
@@ -4959,129 +4706,53 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             write_msg_back(ctx);
         }
         GET_SAVE_CNT => {
-            let v = configured_save_count(ctx, false) as i64;
-            ctx.push(Value::Int(v));
+            ctx.push(Value::Int(configured_save_count(ctx, false) as i64));
             return Ok(true);
         }
         GET_QUICK_SAVE_CNT => {
-            let v = configured_save_count(ctx, true) as i64;
-            ctx.push(Value::Int(v));
+            ctx.push(Value::Int(configured_save_count(ctx, true) as i64));
             return Ok(true);
         }
-        GET_SAVE_NEW_NO => {
-            sync_save_slots_from_disk(ctx, false);
-            let save_cnt = configured_save_count(ctx, false);
-            let v = match params.len() {
-                0 => newest_slot_in_range(
-                    &ctx.globals.syscom.save_slots,
-                    0,
-                    save_cnt as i64,
-                    save_cnt,
-                ),
-                2 => newest_slot_in_range(
-                    &ctx.globals.syscom.save_slots,
-                    p_i64(params, 0),
-                    p_i64(params, 1),
-                    save_cnt,
-                ),
+        GET_SAVE_NEW_NO | GET_QUICK_SAVE_NEW_NO => {
+            let quick = op == GET_QUICK_SAVE_NEW_NO;
+            sync_save_slots_from_disk(ctx, quick);
+            let slots: Vec<SaveSlotState> = if quick {
+                let quick_cnt = configured_save_count(ctx, true);
+                ctx.globals
+                    .syscom
+                    .quick_save_slots
+                    .iter()
+                    .take(quick_cnt)
+                    .cloned()
+                    .collect()
+            } else {
+                let normal = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                let end_cnt = configured_end_save_count(ctx);
+                ctx.globals
+                    .syscom
+                    .save_slots
+                    .iter()
+                    .take(normal)
+                    .chain(ctx.globals.syscom.quick_save_slots.iter().take(quick_cnt))
+                    .chain(ctx.globals.syscom.end_save_slots.iter().take(end_cnt))
+                    .cloned()
+                    .collect()
+            };
+            let value = match params.len() {
+                0 => newest_slot_in_range(&slots, 0, slots.len() as i64, slots.len()),
+                2 => newest_slot_in_range(&slots, p_i64(params, 0), p_i64(params, 1), slots.len()),
                 _ => -1,
             };
-            ctx.push(Value::Int(v));
-            return Ok(true);
-        }
-        GET_QUICK_SAVE_NEW_NO => {
-            sync_save_slots_from_disk(ctx, true);
-            let quick_cnt = configured_save_count(ctx, true);
-            let v = match params.len() {
-                0 => newest_slot_in_range(
-                    &ctx.globals.syscom.quick_save_slots,
-                    0,
-                    quick_cnt as i64,
-                    quick_cnt,
-                ),
-                2 => newest_slot_in_range(
-                    &ctx.globals.syscom.quick_save_slots,
-                    p_i64(params, 0),
-                    p_i64(params, 1),
-                    quick_cnt,
-                ),
-                _ => -1,
-            };
-            ctx.push(Value::Int(v));
+            ctx.push(Value::Int(value));
             return Ok(true);
         }
         GET_SAVE_EXIST | GET_SAVE_YEAR | GET_SAVE_MONTH | GET_SAVE_DAY | GET_SAVE_WEEKDAY
         | GET_SAVE_HOUR | GET_SAVE_MINUTE | GET_SAVE_SECOND | GET_SAVE_MILLISECOND => {
-            let value = resolve_save_no(ctx, p_i64(params, 0))
-                .map(|(kind, idx)| slot_i64(load_save_slot(ctx, kind, idx), op))
+            let value = cached_save_slot(ctx, false, p_i64(params, 0))
+                .map(|slot| slot_i64(slot, op))
                 .unwrap_or(0);
             ctx.push(Value::Int(value));
-            return Ok(true);
-        }
-        GET_SAVE_TITLE
-        | GET_SAVE_MESSAGE
-        | GET_SAVE_FULL_MESSAGE
-        | GET_SAVE_COMMENT
-        | GET_SAVE_APPEND_DIR
-        | GET_SAVE_APPEND_NAME => {
-            let value = resolve_save_no(ctx, p_i64(params, 0))
-                .map(|(kind, idx)| slot_str(load_save_slot(ctx, kind, idx), op))
-                .unwrap_or_default();
-            ctx.push(Value::Str(value));
-            return Ok(true);
-        }
-        SET_SAVE_COMMENT => {
-            if let Some((kind, idx)) = resolve_save_no(ctx, p_i64(params, 0)) {
-                let slot = load_save_slot(ctx, kind, idx);
-                if slot.exist {
-                    slot.comment = params
-                        .get(1)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    persist_save_slot(ctx, kind, idx);
-                }
-            }
-            return Ok(true);
-        }
-        GET_SAVE_VALUE => {
-            let Some(Value::Element(chain)) = params.get(1).map(Value::unwrap_named) else {
-                return Ok(true);
-            };
-            let Some(&form_id) = chain.first() else {
-                return Ok(true);
-            };
-            let start = p_i64(params, 2).max(0) as usize;
-            let count = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            if let Some(values) = read_save_flag_values(ctx, false, p_i64(params, 0), count) {
-                let list = ctx.globals.int_lists.entry(form_id as u32).or_default();
-                if list.len() < start + count {
-                    list.resize(start + count, 0);
-                }
-                list[start..start + count].copy_from_slice(&values);
-            }
-            return Ok(true);
-        }
-        SET_SAVE_VALUE => {
-            let Some(Value::Element(chain)) = params.get(1).map(Value::unwrap_named) else {
-                return Ok(true);
-            };
-            let Some(&form_id) = chain.first() else {
-                return Ok(true);
-            };
-            let start = p_i64(params, 2).max(0) as usize;
-            let count = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            let values: Vec<_> = (0..count)
-                .map(|i| {
-                    ctx.globals
-                        .int_lists
-                        .get(&(form_id as u32))
-                        .and_then(|list| list.get(start + i))
-                        .copied()
-                        .unwrap_or(0)
-                })
-                .collect();
-            write_save_flag_values(ctx, false, p_i64(params, 0), &values);
             return Ok(true);
         }
         GET_QUICK_SAVE_EXIST
@@ -5093,32 +4764,22 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | GET_QUICK_SAVE_MINUTE
         | GET_QUICK_SAVE_SECOND
         | GET_QUICK_SAVE_MILLISECOND => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                ctx.push(Value::Int(0));
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            {
-                let save_cnt = configured_save_count(ctx, false);
-                ensure_slot_loaded_with_counts(
-                    &ctx.project_dir,
-                    true,
-                    save_cnt,
-                    quick_cnt,
-                    &mut ctx.globals.syscom.quick_save_slots,
-                    idx,
-                );
-            }
-            let v = ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .map(|s| slot_i64(s, op))
+            let value = cached_save_slot(ctx, true, p_i64(params, 0))
+                .map(|slot| slot_i64(slot, op))
                 .unwrap_or(0);
-            ctx.push(Value::Int(v));
+            ctx.push(Value::Int(value));
+            return Ok(true);
+        }
+        GET_SAVE_TITLE
+        | GET_SAVE_MESSAGE
+        | GET_SAVE_FULL_MESSAGE
+        | GET_SAVE_COMMENT
+        | GET_SAVE_APPEND_DIR
+        | GET_SAVE_APPEND_NAME => {
+            let value = cached_save_slot(ctx, false, p_i64(params, 0))
+                .map(|slot| slot_str(slot, op))
+                .unwrap_or_default();
+            ctx.push(Value::Str(value));
             return Ok(true);
         }
         GET_QUICK_SAVE_TITLE
@@ -5127,102 +4788,20 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | GET_QUICK_SAVE_COMMENT
         | GET_QUICK_SAVE_APPEND_DIR
         | GET_QUICK_SAVE_APPEND_NAME => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                ctx.push(Value::Str(String::new()));
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            {
-                let save_cnt = configured_save_count(ctx, false);
-                ensure_slot_loaded_with_counts(
-                    &ctx.project_dir,
-                    true,
-                    save_cnt,
-                    quick_cnt,
-                    &mut ctx.globals.syscom.quick_save_slots,
-                    idx,
-                );
-            }
-            let v = ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .map(|s| slot_str(s, op))
+            let value = cached_save_slot(ctx, true, p_i64(params, 0))
+                .map(|slot| slot_str(slot, op))
                 .unwrap_or_default();
-            ctx.push(Value::Str(v));
+            ctx.push(Value::Str(value));
             return Ok(true);
         }
-        SET_QUICK_SAVE_COMMENT => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            ensure_slot_loaded_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            if !ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .map(|slot| slot.exist)
-                .unwrap_or(false)
-            {
-                return Ok(true);
-            }
-            let comment = params
-                .get(1)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            ctx.globals.syscom.quick_save_slots[idx].comment = comment;
-            persist_slot_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
+        SET_SAVE_COMMENT | SET_QUICK_SAVE_COMMENT => {
+            let comment = params.get(1).and_then(|value| value.as_str()).unwrap_or("");
+            set_save_comment(ctx, op == SET_QUICK_SAVE_COMMENT, p_i64(params, 0), comment);
             return Ok(true);
         }
-        GET_QUICK_SAVE_VALUE => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            ensure_slot_loaded_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            let Some(slot) = ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .filter(|slot| slot.exist)
+        GET_SAVE_VALUE | GET_QUICK_SAVE_VALUE => {
+            let Some(Value::Element(chain)) = params.get(1).map(|value| value.unwrap_named())
             else {
-                return Ok(true);
-            };
-            let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) else {
                 return Ok(true);
             };
             let Some(form_id) = chain.first().copied() else {
@@ -5230,9 +4809,11 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             };
             let flag_index = p_i64(params, 2).max(0) as usize;
             let flag_cnt = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            let values: Vec<i64> = (0..flag_cnt)
-                .map(|i| slot.values.get(&(i as i32)).copied().unwrap_or(0))
-                .collect();
+            let Some(values) =
+                read_save_flag_values(ctx, op == GET_QUICK_SAVE_VALUE, p_i64(params, 0), flag_cnt)
+            else {
+                return Ok(true);
+            };
             let list = ctx.globals.int_lists.entry(form_id as u32).or_default();
             if list.len() < flag_index + flag_cnt {
                 list.resize(flag_index + flag_cnt, 0);
@@ -5240,35 +4821,12 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             for (i, value) in values.into_iter().enumerate() {
                 list[flag_index + i] = value;
             }
+            // These commands are FM_VOID: only the referenced list is written.
             return Ok(true);
         }
-        SET_QUICK_SAVE_VALUE => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            ensure_slot_loaded_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            if !ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .map(|slot| slot.exist)
-                .unwrap_or(false)
-            {
-                return Ok(true);
-            }
-            let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) else {
+        SET_SAVE_VALUE | SET_QUICK_SAVE_VALUE => {
+            let Some(Value::Element(chain)) = params.get(1).map(|value| value.unwrap_named())
+            else {
                 return Ok(true);
             };
             let Some(form_id) = chain.first().copied() else {
@@ -5285,22 +4843,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                         .unwrap_or(0)
                 })
                 .collect();
-            let slot = &mut ctx.globals.syscom.quick_save_slots[idx];
-            for (i, value) in values.into_iter().enumerate() {
-                if value == 0 {
-                    slot.values.remove(&(i as i32));
-                } else {
-                    slot.values.insert(i as i32, value);
-                }
-            }
-            persist_slot_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
+            write_save_flag_values(ctx, op == SET_QUICK_SAVE_VALUE, p_i64(params, 0), &values);
             return Ok(true);
         }
         GET_END_SAVE_EXIST => {
@@ -5312,80 +4855,41 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(i64::from(exists)));
             return Ok(true);
         }
-        COPY_SAVE => {
-            let ok = copy_or_change_save_no(ctx, p_i64(params, 0), p_i64(params, 1), false);
+        COPY_SAVE | COPY_QUICK_SAVE => {
+            let quick = op == COPY_QUICK_SAVE;
             ctx.globals.syscom.last_menu_call = op;
+            let source = script_slot_no(ctx, quick, p_i64(params, 0));
+            let target = script_slot_no(ctx, quick, p_i64(params, 1));
+            let ok = if let (Some(source), Some(target)) = (source, target) {
+                copy_or_change_save_no(ctx, source as i64, target as i64, false)
+            } else {
+                false
+            };
             ctx.push(Value::Int(i64::from(ok)));
             return Ok(true);
         }
-        COPY_QUICK_SAVE => {
-            let src = p_i64(params, 0).max(0) as usize;
-            let dst = p_i64(params, 1).max(0) as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            let quick_cnt = configured_save_count(ctx, true);
-            let thumb_config = save_thumb_config(ctx);
-            let ok = copy_slot(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                thumb_config,
-                &mut ctx.globals.syscom.quick_save_slots,
-                src,
-                dst,
-            );
+        CHANGE_SAVE | CHANGE_QUICK_SAVE => {
+            let quick = op == CHANGE_QUICK_SAVE;
             ctx.globals.syscom.last_menu_call = op;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
-            return Ok(true);
-        }
-        CHANGE_SAVE => {
-            let ok = copy_or_change_save_no(ctx, p_i64(params, 0), p_i64(params, 1), true);
-            ctx.globals.syscom.last_menu_call = op;
+            let source = script_slot_no(ctx, quick, p_i64(params, 0));
+            let target = script_slot_no(ctx, quick, p_i64(params, 1));
+            let ok = if let (Some(source), Some(target)) = (source, target) {
+                copy_or_change_save_no(ctx, source as i64, target as i64, true)
+            } else {
+                false
+            };
             ctx.push(Value::Int(i64::from(ok)));
             return Ok(true);
         }
-        CHANGE_QUICK_SAVE => {
-            let a = p_i64(params, 0).max(0) as usize;
-            let b = p_i64(params, 1).max(0) as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            let quick_cnt = configured_save_count(ctx, true);
-            let thumb_config = save_thumb_config(ctx);
-            let ok = change_slot(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                thumb_config,
-                &mut ctx.globals.syscom.quick_save_slots,
-                a,
-                b,
-            );
+        DELETE_SAVE | DELETE_QUICK_SAVE => {
             ctx.globals.syscom.last_menu_call = op;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
-            return Ok(true);
-        }
-        DELETE_SAVE => {
-            let ok = delete_save_no(ctx, p_i64(params, 0));
-            ctx.globals.syscom.last_menu_call = op;
+            let no = script_slot_no(ctx, op == DELETE_QUICK_SAVE, p_i64(params, 0));
+            let ok = if let Some(no) = no {
+                delete_save_no(ctx, no as i64)
+            } else {
+                false
+            };
             ctx.push(Value::Int(i64::from(ok)));
-            return Ok(true);
-        }
-        DELETE_QUICK_SAVE => {
-            let idx = p_i64(params, 0).max(0) as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            let quick_cnt = configured_save_count(ctx, true);
-            let thumb_config = save_thumb_config(ctx);
-            let ok = delete_slot(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                thumb_config,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            ctx.globals.syscom.last_menu_call = op;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
             return Ok(true);
         }
         CALL_CONFIG_MENU => {
@@ -6581,6 +6085,7 @@ mod global_save_init_tests {
         for (minor_version, planetarian, sound_count) in [
             (0, false, 4),
             (0, false, 5),
+            (1, false, 5),
             (1, false, 32),
             (2, false, 32),
             (2, true, 32),
@@ -6704,7 +6209,7 @@ mod global_save_init_tests {
                     .iter()
                     .all(|&value| value == 200)
             );
-            if minor_version == 0 {
+            if sound_count < cfg.sound_user_volume.len() {
                 assert_eq!(
                     &cfg.sound_user_volume[sound_count..],
                     &defaults.sound_user_volume[sound_count..]
@@ -6778,10 +6283,13 @@ mod global_save_init_tests {
             );
             let mut trailing = payload.clone();
             trailing.push(0);
+            let mut rejected = defaults.clone();
             assert!(
-                save_versions::read_config(header, &trailing, &mut defaults.clone(), &game_id)
-                    .is_err()
+                save_versions::read_config(header, &trailing, &mut rejected, &game_id).is_err()
             );
+            if minor_version == 1 {
+                assert_eq!(rejected, defaults, "invalid layout must not apply settings");
+            }
             let unknown = original_save::OriginalConfigSaveHeader {
                 minor_version: 99,
                 ..header
@@ -6935,7 +6443,7 @@ mod global_save_init_tests {
 
     #[test]
     fn original_global_save_uses_one_byte_character_voice_flags() {
-        for (major, minor) in [(1, 2), (1, 5), (2, 0)] {
+        for (major, minor) in [(1, 2), (1, 3), (1, 5), (2, 0)] {
             for empty_cg in [false, true] {
                 check_original_global_save(major, minor, empty_cg);
             }

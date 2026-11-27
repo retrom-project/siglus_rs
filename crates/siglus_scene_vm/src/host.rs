@@ -418,7 +418,7 @@ impl SiglusHost {
     pub fn step(&mut self, dt_ms: u32) -> Result<bool> {
         let _ = dt_ms;
         self.last_step = Some(Instant::now());
-        if self.pending_exit {
+        if self.exit_requested() {
             return Ok(true);
         }
         if self.native_messagebox_pending() {
@@ -432,13 +432,17 @@ impl SiglusHost {
             crate::render::vita_stats::phase(crate::render::vita_stats::PUMP, start);
         }
         // eng_main.cpp checks game_end_flag before the presentation phase.
-        if self.pending_exit {
+        if self.exit_requested() {
             return Ok(true);
         }
         self.redraw()?;
         // An idle script/proc stack is not END_GAME. Platform hosts destroy
         // the session on true, so report only an explicit exit request.
-        Ok(self.pending_exit)
+        Ok(self.exit_requested())
+    }
+
+    fn exit_requested(&self) -> bool {
+        host_exit_requested(self.pending_exit, self.vm.ctx.globals.system.active_flag)
     }
 
     pub fn mouse_move(&mut self, x: f64, y: f64) {
@@ -1872,4 +1876,26 @@ pub fn parse_bool_exit(result: Result<bool>, context: &str) -> i32 {
 
 pub fn default_frame_interval_ms(dt_ms: u32) -> u32 {
     if dt_ms == 0 { FRAME_INTERVAL_MS } else { dt_ms }
+}
+
+fn host_exit_requested(pending: bool, active: bool) -> bool {
+    // SYSCOM.END_GAME sets pending_exit and deactivates the engine.
+    // An idle script/proc stack alone is not END_GAME.
+    pending || !active
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::host_exit_requested;
+
+    #[test]
+    fn native_game_end_exits_even_with_a_suspended_script_flow() {
+        assert!(host_exit_requested(false, false));
+        assert!(host_exit_requested(true, true));
+    }
+
+    #[test]
+    fn running_or_idle_active_scripts_do_not_exit_early() {
+        assert!(!host_exit_requested(false, true));
+    }
 }
