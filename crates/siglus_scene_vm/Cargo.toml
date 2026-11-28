@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
+compatibility-probe = []
 nfs = ["dep:game-network", "game-network/nfs", "siglus_assets/nfs"]
 smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 # Replaces the monotonic clock with one advanced by hand

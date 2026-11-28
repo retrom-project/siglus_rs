@@ -671,6 +671,8 @@ pub struct SyscomRuntimeState {
     pub current_save_message: String,
     pub current_save_full_message: String,
     pub total_play_time: i64,
+    /// One header cache per physical save number, shared by absolute, quick
+    /// and end-save commands. The cache is not part of the on-disk save format.
     pub save_slots: Vec<SaveSlotState>,
     pub quick_save_slots: Vec<SaveSlotState>,
     /// Header cache for absolute numbers after the normal and quick ranges.
@@ -679,7 +681,6 @@ pub struct SyscomRuntimeState {
     pub inner_save_streams: Vec<Vec<u8>>,
     pub sel_save_stock_stream: Vec<u8>,
     pub sel_save_ids: Vec<[u16; 7]>,
-    pub end_save_exists: bool,
     pub last_menu_call: i32,
     pub system_extra_int_value: i64,
     pub system_extra_str_value: String,
@@ -831,7 +832,6 @@ impl Default for SyscomRuntimeState {
             inner_save_streams: Vec::new(),
             sel_save_stock_stream: Vec::new(),
             sel_save_ids: Vec::new(),
-            end_save_exists: false,
             last_menu_call: 0,
             system_extra_int_value: 0,
             system_extra_str_value: String::new(),

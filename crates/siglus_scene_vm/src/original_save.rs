@@ -31,6 +31,57 @@ pub enum SaveKind {
     End,
 }
 
+/// Script SAVE/LOAD commands take an absolute file number. QUICK_* commands
+/// take an index within the quick region; END_* addresses its optional slot.
+/// See the original manual's quick-save supplement and end-save chapter.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SaveSlotLayout {
+    pub normal_count: usize,
+    pub quick_count: usize,
+    pub end_enabled: bool,
+}
+
+impl SaveSlotLayout {
+    pub fn from_config(config: Option<&crate::formats::gameexe::GameexeConfig>) -> Self {
+        let count = |keys: [&str; 2], default, maximum| {
+            config
+                .and_then(|cfg| keys.iter().find_map(|key| cfg.get_usize(key)))
+                .unwrap_or(default)
+                .min(maximum)
+        };
+        Self {
+            normal_count: count(["#SAVE.CNT", "SAVE.CNT"], 10, 10000),
+            quick_count: count(["#QUICK_SAVE.CNT", "QUICK_SAVE.CNT"], 3, 10000),
+            end_enabled: count(["#END_SAVE.CNT", "END_SAVE.CNT"], 1, 1) != 0,
+        }
+    }
+
+    pub fn total_count(self) -> usize {
+        self.normal_count + self.quick_count + usize::from(self.end_enabled)
+    }
+
+    pub fn file_no(self, kind: SaveKind, index: usize) -> Option<usize> {
+        let count = match kind {
+            SaveKind::Normal => self.total_count(),
+            SaveKind::Quick => self.quick_count,
+            SaveKind::End => usize::from(self.end_enabled),
+        };
+        (index < count).then(|| original_save_no(self.normal_count, self.quick_count, kind, index))
+    }
+
+    pub fn script_file_no(self, quick: bool, index: i64) -> Option<usize> {
+        let index = usize::try_from(index).ok()?;
+        self.file_no(
+            if quick {
+                SaveKind::Quick
+            } else {
+                SaveKind::Normal
+            },
+            index,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LocalSaveLayout {
     CurrentEnvelope,
@@ -1121,7 +1172,8 @@ pub fn write_header_in_place(path: &Path, header: &OriginalSaveHeader) -> Result
             bail!("save file too short for header update: {}", path.display());
         }
         data[..header.header_size()].copy_from_slice(&header.to_bytes());
-        fs::write(path, data).with_context(|| format!("write save file {}", path.display()))?;
+        crate::resource::write_file_bytes(path, data)
+            .with_context(|| format!("write save file {}", path.display()))?;
         crate::resource::invalidate_game_path_cache(path);
         Ok(())
     }
@@ -1138,10 +1190,11 @@ pub fn write_local_save_file(
     let mut out = header.to_bytes();
     out.extend_from_slice(&packed);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        crate::resource::create_dir_all(parent)
             .with_context(|| format!("create save dir {}", parent.display()))?;
     }
-    fs::write(path, out).with_context(|| format!("write save file {}", path.display()))?;
+    crate::resource::write_file_bytes(path, out)
+        .with_context(|| format!("write save file {}", path.display()))?;
     crate::resource::invalidate_game_path_cache(path);
     Ok(())
 }
@@ -1224,12 +1277,13 @@ pub fn write_global_save_file(project_dir: &Path, global_stream: &[u8]) -> Resul
     };
     let path = save_dir(project_dir).join("global.sav");
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        crate::resource::create_dir_all(parent)
             .with_context(|| format!("create save dir {}", parent.display()))?;
     }
     let mut out = header.to_bytes();
     out.extend_from_slice(&packed);
-    fs::write(&path, out).with_context(|| format!("write global save file {}", path.display()))?;
+    crate::resource::write_file_bytes(&path, out)
+        .with_context(|| format!("write global save file {}", path.display()))?;
     crate::resource::invalidate_game_path_cache(&path);
     Ok(())
 }
@@ -1272,7 +1326,7 @@ pub fn write_read_save_file(project_dir: &Path, scene_rows: &[(String, Vec<u8>)]
     let packed = pack_buffer(&stream.into_inner());
     let path = save_dir(project_dir).join("read.sav");
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        crate::resource::create_dir_all(parent)
             .with_context(|| format!("create save dir {}", parent.display()))?;
     }
     let mut out = Vec::with_capacity(16 + packed.len());
@@ -1281,7 +1335,8 @@ pub fn write_read_save_file(project_dir: &Path, scene_rows: &[(String, Vec<u8>)]
     push_i32(&mut out, packed.len().min(i32::MAX as usize) as i32);
     push_i32(&mut out, scene_rows.len().min(i32::MAX as usize) as i32);
     out.extend_from_slice(&packed);
-    fs::write(&path, out).with_context(|| format!("write read save file {}", path.display()))?;
+    crate::resource::write_file_bytes(&path, out)
+        .with_context(|| format!("write read save file {}", path.display()))?;
     crate::resource::invalidate_game_path_cache(&path);
     Ok(())
 }
@@ -1348,12 +1403,13 @@ pub fn write_config_save_file(project_dir: &Path, config_stream: &[u8]) -> Resul
     };
     let path = save_dir(project_dir).join("config.sav");
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        crate::resource::create_dir_all(parent)
             .with_context(|| format!("create save dir {}", parent.display()))?;
     }
     let mut out = header.to_bytes();
     out.extend_from_slice(&packed);
-    fs::write(&path, out).with_context(|| format!("write config save file {}", path.display()))?;
+    crate::resource::write_file_bytes(&path, out)
+        .with_context(|| format!("write config save file {}", path.display()))?;
     crate::resource::invalidate_game_path_cache(&path);
     Ok(())
 }
