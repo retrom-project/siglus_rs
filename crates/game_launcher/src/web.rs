@@ -14,6 +14,38 @@ use crate::nls::Nls;
 use crate::probe;
 use crate::runtime::{self, FramebufferGame, GameKey, PointerButton};
 
+// Keep SiglusEngine Retrom wasm-bindgen exports linked into the unified cdylib.
+pub use siglus_scene_vm::retrom_host::{RetromGame, RetromRenderer, retrom_resource_key};
+pub use siglus_scene_vm::wasm_vfs::siglus_wasm_vfs_read_len;
+
+fn js_error(error: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&format!("{error:#}"))
+}
+
+fn vk_to_game_key(code: i32) -> Option<GameKey> {
+    Some(match code {
+        13 => GameKey::Enter,
+        27 => GameKey::Escape,
+        32 => GameKey::Space,
+        33 => GameKey::PageUp,
+        34 => GameKey::PageDown,
+        35 => GameKey::End,
+        36 => GameKey::Home,
+        37 => GameKey::Left,
+        38 => GameKey::Up,
+        39 => GameKey::Right,
+        40 => GameKey::Down,
+        8 => GameKey::Backspace,
+        9 => GameKey::Tab,
+        16 => GameKey::Shift,
+        17 => GameKey::Ctrl,
+        112..=123 => GameKey::F((code - 111) as u8),
+        48..=57 => GameKey::Char(code as u8 as char),
+        65..=90 => GameKey::Char((code as u8 as char).to_ascii_lowercase()),
+        _ => return None,
+    })
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = console, js_name = error)]
@@ -112,6 +144,7 @@ impl WebGame {
     #[wasm_bindgen(constructor)]
     pub fn new(root: &str, engine: &str, nls: Option<String>) -> Result<WebGame, JsValue> {
         install_panic_hook();
+        runtime::ensure_embedded_font_registered();
         let nls = nls.as_deref().and_then(Nls::parse);
         runtime::open(Path::new(root), probe::engine_from_id(engine), nls)
             .map(|game| WebGame { game })
@@ -178,6 +211,137 @@ impl WebGame {
 
     pub fn close(&mut self) {
         self.game.shutdown();
+    }
+}
+
+/// Controlled Retrom browser ABI for software-rendered engines (RealLive, AVG32).
+/// Mirrors `RetromGame`'s promise-root method surface for JSPI compatibility while
+/// exposing zero-copy RGBA framebuffer pointers into linear Wasm memory.
+#[wasm_bindgen]
+pub struct RetromFramebufferGame {
+    game: Option<Box<dyn FramebufferGame>>,
+}
+
+#[wasm_bindgen]
+impl RetromFramebufferGame {
+    /// Kept on one Wasm stack so JSPI can suspend synchronous filesystem reads.
+    pub fn create(engine: &str, nls: Option<String>) -> Result<RetromFramebufferGame, JsValue> {
+        install_panic_hook();
+        runtime::ensure_embedded_font_registered();
+        let nls = nls.as_deref().and_then(Nls::parse);
+        let kind = probe::engine_from_id(engine);
+        let game = runtime::open_with_clock(Path::new("."), kind, nls, true).map_err(js_error)?;
+        Ok(Self { game: Some(game) })
+    }
+
+    /// Advances one frame; returns `true` once the game has exited (matching `RetromGame`).
+    pub fn step(&mut self, dt_ms: u32) -> Result<bool, JsValue> {
+        let game = self
+            .game
+            .as_mut()
+            .ok_or_else(|| js_error("SIGLUS_STOPPED"))?;
+        let running = game.step(dt_ms.clamp(1, 100));
+        Ok(!running)
+    }
+
+    pub fn persist(&mut self) -> Result<(), JsValue> {
+        let game = self
+            .game
+            .as_mut()
+            .ok_or_else(|| js_error("SIGLUS_STOPPED"))?;
+        game.persist();
+        Ok(())
+    }
+
+    pub fn width(&self) -> u32 {
+        self.game.as_ref().map_or(0, |game| game.size().0)
+    }
+
+    pub fn height(&self) -> u32 {
+        self.game.as_ref().map_or(0, |game| game.size().1)
+    }
+
+    pub fn frame_ptr(&self) -> *const u8 {
+        self.game
+            .as_ref()
+            .map_or(std::ptr::null(), |game| game.frame().as_ptr())
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.game.as_ref().map_or(0, |game| game.frame().len())
+    }
+
+    pub fn has_save_progress(&self) -> bool {
+        self.game
+            .as_ref()
+            .is_some_and(|game| game.has_save_progress())
+    }
+
+    pub fn save_file_hint(&self) -> Option<String> {
+        self.game.as_ref().and_then(|game| game.save_file_hint())
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.game
+            .as_ref()
+            .is_none_or(|game| game.cursor_visible())
+    }
+
+    pub fn title(&self) -> String {
+        self.game
+            .as_ref()
+            .map_or_else(String::new, |game| game.title())
+    }
+
+    pub fn pointer(&mut self, x: f64, y: f64, button: i32, down: bool) {
+        if let Some(game) = self.game.as_mut() {
+            game.pointer_move(x.round() as i32, y.round() as i32);
+            match button {
+                0 => game.pointer_button(PointerButton::Left, down),
+                2 => game.pointer_button(PointerButton::Right, down),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn wheel(&mut self, delta: i32) {
+        if delta != 0
+            && let Some(game) = self.game.as_mut()
+        {
+            game.wheel(delta < 0);
+        }
+    }
+
+    pub fn key(&mut self, code: i32, down: bool) {
+        if let Some(key) = vk_to_game_key(code)
+            && let Some(game) = self.game.as_mut()
+        {
+            game.key(key, down);
+        }
+    }
+
+    pub fn text(&mut self, text: &str) {
+        if let Some(game) = self.game.as_mut() {
+            game.text(text);
+        }
+    }
+
+    pub fn volume(&mut self, volume: f64) {
+        if let Some(game) = self.game.as_mut() {
+            game.set_host_volume(volume.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn paused(&mut self, paused: bool) {
+        if let Some(game) = self.game.as_mut() {
+            game.set_host_paused(paused);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut game) = self.game.take() {
+            game.stop_without_saving();
+        }
     }
 }
 

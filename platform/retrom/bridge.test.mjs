@@ -20,7 +20,10 @@ async function fixture(failure, hooks = {}) {
     async resume() {this.state = "running";}
     async close() {this.state = "closed";}
   }
-  const context = vm.createContext({AudioContext, Set, Blob, failure, hooks, calls,
+  const memory = {buffer: new ArrayBuffer(20)};
+  new Uint8Array(memory.buffer, 4, 16).set([10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]);
+  const drawn = [];
+  const context = vm.createContext({AudioContext, Set, Blob, Uint8ClampedArray, failure, hooks, calls, memory, drawn,
     window: target,
     requestAnimationFrame: callback => {frames.set(++nextFrame, callback); return nextFrame;},
     cancelAnimationFrame: id => frames.delete(id),
@@ -34,7 +37,7 @@ async function fixture(failure, hooks = {}) {
   // evaluated. Preserve that timing: replacing the global afterwards is late.
   module("./pkg/siglus_scene_vm.js", `
     const CachedAudioContext = AudioContext;
-    export default async () => {if (failure === "init") throw Error("init failed");};
+    export default async () => {if (failure === "init") throw Error("init failed"); return {memory};};
     export function retrom_resource_key() {return "";}
     export class RetromRenderer {static async create() {return new RetromRenderer();}}
     export class RetromGame {
@@ -50,12 +53,32 @@ async function fixture(failure, hooks = {}) {
       key() {calls.push("key");} text() {calls.push("text");} volume() {calls.push("volume");}
       pointer(...args) {calls.push("pointer"); return hooks.pointer?.(...args);}
     }
+    export class RetromFramebufferGame {
+      static async create(engine, nls) {
+        new CachedAudioContext();
+        calls.push("fb:create:" + engine + ":" + nls);
+        if (failure === "create") throw Error("create failed");
+        return new RetromFramebufferGame();
+      }
+      width() {return 2;} height() {return 2;}
+      frame_ptr() {return 4;} frame_len() {return 16;}
+      cursor_visible() {return true;}
+      has_save_progress() {return Boolean(hooks.progress);}
+      async step(dt) {calls.push("fb:step:" + (dt > 0)); return hooks.step ? await hooks.step() : false;}
+      persist() {calls.push("persist");} stop() {calls.push("stop"); hooks.stop?.();}
+      free() {calls.push("free");} paused(v) {calls.push("paused:" + v);}
+      key(code, down) {calls.push("key:" + code + ":" + down);} text() {calls.push("text");}
+      volume(v) {calls.push("volume:" + v);}
+      pointer(...args) {calls.push("pointer"); return hooks.pointer?.(...args);}
+    }
   `);
   module("./project.mjs", `export const projectView = () => ({exists: () => true, count: () => 0});`);
   module("../wasm/siglus_save_store.js", `
     export class SiglusSaveStore {
-      static transient() {return new SiglusSaveStore();}
-      bind() {} async close() {} list() {return [];} async export() {return {files: []};}
+      constructor(config) {this.config = config;}
+      static transient(_scope, _base, _err, config) {return new SiglusSaveStore(config);}
+      bind() {} async close() {} list() {return [];}
+      async export() {return {format: this.config?.format ?? "siglus-save-files", files: []};}
     }
   `);
   const load = async name => {
@@ -67,10 +90,18 @@ async function fixture(failure, hooks = {}) {
   };
   const bridge = new vm.SourceTextModule(source, {context, identifier: "bridge.mjs", importModuleDynamically: load});
   await bridge.link(load); await bridge.evaluate();
-  const create = () => bridge.namespace.create({canvas: {
-    getContext() {}, focus() {}, getBoundingClientRect() {return {left: 0, top: 0, width: 1280, height: 720};}, ...target,
-  }, files: [], language: "chs", identity: "test", onFailure: error => {throw error;}});
-  return {create, contexts, context, AudioContext, calls, events, frames,
+  const create = (extra = {}) => bridge.namespace.create({canvas: {
+    style: {},
+    getContext(kind) {
+      if (kind !== "2d") return null;
+      return {
+        createImageData(w, h) {return {width: w, height: h, data: new Uint8ClampedArray(w * h * 4)};},
+        putImageData(img) {drawn.push([...img.data]);},
+      };
+    },
+    focus() {}, getBoundingClientRect() {return {left: 0, top: 0, width: 1280, height: 720};}, ...target,
+  }, files: [], language: "chs", identity: "test", onFailure: error => {throw error;}, ...extra});
+  return {create, contexts, context, AudioContext, calls, events, frames, drawn,
     frame() {const [id, callback] = frames.entries().next().value; frames.delete(id); callback();}};
 }
 
@@ -155,4 +186,27 @@ test("shutdown still releases Wasm and audio when stopping the engine throws", a
   assert.equal(f.contexts[0].state, "closed");
   assert.ok(f.calls.includes("free"));
   assert.equal(f.context.AudioContext, f.AudioContext);
+});
+
+test("framebuffer engines render via 2D canvas, track native save progress, and forward pause/volume/PageUp", async () => {
+  const hooks = {progress: false}, f = await fixture(undefined, hooks);
+  const session = await f.create({engine: "avg32", nls: "gbk", language: undefined});
+  assert.equal(f.calls[0], "fb:create:avg32:gbk");
+  assert.equal(f.drawn.length, 1);
+  assert.deepEqual(f.drawn[0].slice(0, 4), [10, 20, 30, 255]);
+  assert.equal(session.status().progress, false);
+  hooks.progress = true;
+  assert.equal(session.status().progress, true);
+  f.events.get("keydown")({type: "keydown", code: "PageUp", key: "PageUp", preventDefault() {}});
+  session.volume(0.5);
+  await new Promise(resolve => setImmediate(resolve));
+  await session.pause();
+  await session.resume();
+  const exported = await session.export();
+  assert.equal(exported.snapshot.format, "avg32-save-files");
+  assert.ok(f.calls.includes("key:33:true"));
+  assert.ok(f.calls.includes("volume:0.5"));
+  assert.ok(f.calls.includes("paused:true"));
+  assert.ok(f.calls.includes("paused:false"));
+  await session.close();
 });

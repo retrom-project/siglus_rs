@@ -13,7 +13,7 @@ def dependency_graph():
         "cargo", "metadata", "--locked", "--format-version=1",
         "--filter-platform", "wasm32-unknown-unknown"], cwd=ROOT))
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    pending = [p["id"] for p in metadata["packages"] if p["name"] == "siglus_scene_vm"]
+    pending = [p["id"] for p in metadata["packages"] if p["name"] == "game_launcher"]
     reached = set()
     while pending:
         identity = pending.pop()

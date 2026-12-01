@@ -4,7 +4,14 @@ import {projectView} from "./project.mjs";
 export const abi = "siglus-host-v1";
 export async function create(options) {
   const {canvas, files, language, identity, restore, onFailure, onExit} = options;
+  const engine = options.engine ?? "siglus";
+  if (engine !== "siglus" && engine !== "reallive" && engine !== "avg32") {
+    throw new Error("SIGLUS_ENGINE_INVALID");
+  }
+  const isSiglus = engine === "siglus";
   let revision = 0, acknowledged = restore ? 0 : -1, frames = 0, stopped = false, paused = false, request = 0;
+  let lastFrameAt = null;
+  const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
   const audio = audioContexts();
   let game, store;
   let tail = Promise.resolve(), closing;
@@ -42,15 +49,20 @@ export async function create(options) {
   try {
     // wasm-bindgen caches AudioContext while evaluating its module. Install
     // lifecycle tracking first, including for its temporary startup context.
-    const {default: init, RetromRenderer, RetromGame, retrom_resource_key} = await import("./pkg/siglus_scene_vm.js");
-    await init({module_or_path: options.wasmURL});
-    const view = projectView(files, language, options.readFile);
-    if (!view.exists("key.toml")) {
+    const {default: init, RetromRenderer, RetromGame, RetromFramebufferGame, retrom_resource_key} = await import("./pkg/siglus_scene_vm.js");
+    const wasm = await init({module_or_path: options.wasmURL});
+    const view = projectView(files, isSiglus ? language : "original", options.readFile);
+    if (isSiglus && !view.exists("key.toml")) {
       let config = "override_string_encryption = \"mdl\"\n";
       if (view.exists("Gameexe.dat")) config = retrom_resource_key(await view.original("Gameexe.dat"), await view.original("Scene.pck"));
       view.set("key.toml", new TextEncoder().encode(config));
     }
-    store = SiglusSaveStore.transient(identity, view, onFailure);
+    const storeConfig = isSiglus
+      ? {format: "siglus-save-files", baseSaveDirs: ["savedata"]}
+      : engine === "reallive"
+        ? {format: "reallive-save-files", baseSaveDirs: ["savedata_rs"]}
+        : {format: "avg32-save-files", baseSaveDirs: []};
+    store = SiglusSaveStore.transient(identity, view, onFailure, storeConfig);
     if (restore) await store.import(restore);
     store.bind(); globalThis.siglusKnownFileCount = () => view.count();
     const write = globalThis.siglusWriteFile;
@@ -63,9 +75,31 @@ export async function create(options) {
       if (result && typeof result.then === "function") return result.then(() => {revision++;});
       revision++;
     };
-    canvas.getContext("webgl2", {preserveDrawingBuffer: true, alpha: false, antialias: false});
-    const renderer = await RetromRenderer.create(canvas);
-    game = await RetromGame.create(renderer);
+    let present = () => {};
+    if (isSiglus) {
+      canvas.getContext("webgl2", {preserveDrawingBuffer: true, alpha: false, antialias: false});
+      const renderer = await RetromRenderer.create(canvas);
+      game = await RetromGame.create(renderer);
+    } else {
+      const ctx = canvas.getContext("2d", {alpha: false});
+      if (!ctx) throw new Error("SIGLUS_CANVAS_2D_UNAVAILABLE");
+      game = await RetromFramebufferGame.create(engine, options.nls ?? "auto");
+      let imageData = null;
+      present = () => {
+        const w = game.width(), h = game.height();
+        if (!w || !h) return;
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w; canvas.height = h; imageData = null;
+        }
+        const ptr = game.frame_ptr(), len = game.frame_len();
+        const memory = wasm?.memory;
+        if (!ptr || len !== w * h * 4 || !memory) return;
+        if (!imageData) imageData = ctx.createImageData(w, h);
+        imageData.data.set(new Uint8ClampedArray(memory.buffer, ptr, len));
+        ctx.putImageData(imageData, 0, 0);
+        if (canvas.style) canvas.style.cursor = game.cursor_visible() ? "" : "none";
+      };
+    }
     canvas.width = game.width(); canvas.height = game.height();
     const move = event => {
       const rect = canvas.getBoundingClientRect();
@@ -96,17 +130,27 @@ export async function create(options) {
       if (event.type === "keydown") void audio.resume().catch(onFailure);
     };
     listen(window, "keydown", key); listen(window, "keyup", key); listen(window, "blur", () => input(releaseInput));
+    const stepDelta = () => {
+      if (isSiglus) return 16;
+      const now = nowMs();
+      const dt = lastFrameAt === null ? 16 : Math.max(1, Math.min(50, Math.round(now - lastFrameAt)));
+      lastFrameAt = now;
+      return dt;
+    };
     const tick = () => {
       if (stopped || paused) return;
-      void serial(() => game.step(16)).then(exited => {
+      const dt = stepDelta();
+      void serial(() => game.step(dt)).then(exited => {
+        if (!stopped) present();
         frames++;
         if (stopped || paused) return;
         if (exited) {void onExit?.(); return;}
         request = requestAnimationFrame(tick);
       }).catch(fail);
     };
-    await serial(() => game.step(16)); frames++; request = requestAnimationFrame(tick);
+    await serial(() => game.step(stepDelta())); present(); frames++; request = requestAnimationFrame(tick);
     const progress = () => {
+      if (!isSiglus) return Boolean(game?.has_save_progress());
       const visit = path => store.list(path).some(child => {
         const name = path + "/" + child;
         return store.exists(name) ? /(?:^|\/)\d+\.sav$/i.test(name) && store.size(name) > 0 : visit(name);
@@ -120,13 +164,13 @@ export async function create(options) {
       export: () => serial(async () => {await game.persist(); return {snapshot: await store.export(), revision: String(revision)};}),
       pause: async () => {
         if (stopped || paused) return;
-        paused = true; cancelAnimationFrame(request); await audio.pause();
+        paused = true; lastFrameAt = null; cancelAnimationFrame(request); await audio.pause();
         await serial(async () => {await releaseInput(); await game.paused(true);});
       },
       resume: async () => {
         if (stopped || !paused) return;
         await serial(async () => {await audio.resume(); await game.paused(false);});
-        if (!stopped) {paused = false; request = requestAnimationFrame(tick);}
+        if (!stopped) {paused = false; lastFrameAt = null; request = requestAnimationFrame(tick);}
       },
       volume: value => {void serial(() => {if (!stopped) return game.volume(value);}).catch(fail);},
       close,
@@ -136,7 +180,7 @@ export async function create(options) {
 
 function keyCode(code) {
   const keys = {Enter: 13, NumpadEnter: 13, Escape: 27, Space: 32, Backspace: 8, Tab: 9, Delete: 46,
-    ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35,
+    PageUp: 33, PageDown: 34, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35,
     ShiftLeft: 16, ShiftRight: 16, ControlLeft: 17, ControlRight: 17};
   if (code in keys) return keys[code];
   if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3);

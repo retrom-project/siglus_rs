@@ -10,21 +10,30 @@ use crate::nls::Nls;
 pub struct Avg32Game {
     engine: Avg32Engine,
     frame: Vec<u8>,
+    virtual_clock: bool,
     ended: bool,
 }
 
 impl Avg32Game {
     pub fn open(root: &Path, nls: Nls) -> Result<Self> {
+        Self::open_with_clock(root, nls, false)
+    }
+
+    pub fn open_with_clock(root: &Path, nls: Nls, virtual_clock: bool) -> Result<Self> {
+        let auto_nls = nls == Nls::Auto;
         let engine = Avg32Engine::open(
             root,
             EngineOptions {
+                virtual_clock,
                 nls: nls.to_avg32(),
+                auto_nls,
                 ..EngineOptions::default()
             },
         )?;
         Ok(Self {
             engine,
             frame: vec![0; (AVG32_WIDTH * AVG32_HEIGHT * 4) as usize],
+            virtual_clock,
             ended: false,
         })
     }
@@ -51,9 +60,12 @@ impl FramebufferGame for Avg32Game {
         (AVG32_WIDTH, AVG32_HEIGHT)
     }
 
-    fn step(&mut self, _dt_ms: u32) -> bool {
+    fn step(&mut self, dt_ms: u32) -> bool {
         if self.ended {
             return false;
+        }
+        if self.virtual_clock {
+            self.engine.advance_clock(u64::from(dt_ms));
         }
         self.engine.tick();
         for warning in self.engine.take_warnings() {
@@ -67,7 +79,7 @@ impl FramebufferGame for Avg32Game {
         if !self.engine.running() {
             self.ended = true;
         }
-        self.frame = self.engine.frame_rgba();
+        self.engine.render_rgba_into(&mut self.frame);
         !self.ended
     }
 
@@ -112,6 +124,34 @@ impl FramebufferGame for Avg32Game {
 
     fn title(&self) -> String {
         self.engine.window_title().to_owned()
+    }
+
+    fn persist(&mut self) {
+        if self.engine.has_save_progress() {
+            self.engine.save_global_flags();
+        }
+    }
+
+    fn set_host_volume(&mut self, volume: f64) {
+        self.engine.set_host_volume(volume);
+    }
+
+    fn set_host_paused(&mut self, paused: bool) {
+        self.engine.set_host_paused(paused);
+    }
+
+    fn has_save_progress(&self) -> bool {
+        self.engine.has_save_progress()
+    }
+
+    fn save_file_hint(&self) -> Option<String> {
+        Some(self.engine.save_file_name())
+    }
+
+    fn stop_without_saving(&mut self) {
+        self.engine.system_mut().sound.stop_all();
+        self.engine.system_mut().running = false;
+        self.ended = true;
     }
 
     fn shutdown(&mut self) {

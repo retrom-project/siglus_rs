@@ -64,3 +64,20 @@ test("renaming a base save commits only after its asynchronous read succeeds", a
   assert.deepEqual(store.readRange("savedata/0002.sav", 0, 3), Uint8Array.of(7, 8, 9));
   await store.close();
 });
+
+test("save store supports custom format and baseSaveDirs for RealLive and AVG32", async () => {
+  const base = projectView([{path: "SAVE.SAV", sizeBytes: 8}, {path: "savedata_rs/save000.sav", sizeBytes: 4}], "original",
+    async (path, offset, length) => new Uint8Array(length).fill(path.startsWith("SAVE") ? 9 : 3));
+  const avg = SiglusSaveStore.transient("game:avg32", base, console.error, {format: "avg32-save-files", baseSaveDirs: []});
+  avg.write("SAVE.SAV", Uint8Array.of(1, 2, 3, 4));
+  const avgSnap = await avg.export();
+  assert.equal(avgSnap.format, "avg32-save-files");
+  assert.deepEqual(avgSnap.files.map(f => f.path), ["save.sav"]);
+  await avg.close();
+
+  const rl = SiglusSaveStore.transient("game:reallive", base, console.error, {format: "reallive-save-files", baseSaveDirs: ["savedata_rs"]});
+  const rlSnap = await rl.export();
+  assert.equal(rlSnap.format, "reallive-save-files");
+  assert.deepEqual(rlSnap.files.map(f => f.path), ["savedata_rs/save000.sav"]);
+  await rl.close();
+});
