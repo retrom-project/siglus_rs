@@ -57,6 +57,8 @@ pub struct Sound {
     /// Per-channel volume (0-255) and mute state: BGM, WAV, KOE, SE.
     pub volumes: [i32; 4],
     pub muted: [bool; 4],
+    host_volume: f64,
+    host_paused: bool,
     koe_tables: BTreeMap<i32, Vec<KoeEntry>>,
     cd_tracks: Option<BTreeMap<usize, CdTrack>>,
     game_root: PathBuf,
@@ -106,6 +108,8 @@ impl Sound {
             koe_enabled: true,
             volumes: [255; 4],
             muted: [false; 4],
+            host_volume: 1.0,
+            host_paused: false,
             koe_tables: BTreeMap::new(),
             cd_tracks: None,
             game_root: game_root.to_path_buf(),
@@ -133,6 +137,8 @@ impl Sound {
             koe_enabled: true,
             volumes: [255; 4],
             muted: [false; 4],
+            host_volume: 1.0,
+            host_paused: false,
             koe_tables: BTreeMap::new(),
             cd_tracks: None,
             game_root: game_root.to_path_buf(),
@@ -154,7 +160,38 @@ impl Sound {
         if self.muted[channel] {
             0.0
         } else {
-            f64::from(self.volumes[channel].clamp(0, 255)) / 255.0
+            (f64::from(self.volumes[channel].clamp(0, 255)) / 255.0) * self.host_volume
+        }
+    }
+
+    pub fn set_host_volume(&mut self, volume: f64) {
+        self.host_volume = volume.clamp(0.0, 1.0);
+        for channel in 0..4 {
+            self.apply_volume(channel);
+        }
+    }
+
+    pub fn set_host_paused(&mut self, paused: bool) {
+        if self.host_paused == paused {
+            return;
+        }
+        self.host_paused = paused;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let handles = self
+                .bgm
+                .iter_mut()
+                .chain(self.waves.values_mut())
+                .chain(self.koe.iter_mut())
+                .chain(self.se.iter_mut())
+                .chain(self.movie.iter_mut());
+            for handle in handles {
+                if paused {
+                    handle.pause(Tween::default());
+                } else {
+                    handle.resume(Tween::default());
+                }
+            }
         }
     }
 
@@ -183,7 +220,11 @@ impl Sound {
                 ..Default::default()
             });
         }
-        manager.play(data.with_settings(settings)).ok()
+        let mut handle = manager.play(data.with_settings(settings)).ok()?;
+        if self.host_paused {
+            handle.pause(Tween::default());
+        }
+        Some(handle)
     }
 
     #[cfg(target_os = "horizon")]
@@ -334,9 +375,11 @@ impl Sound {
         let Ok(bytes) = resources.read("WAV", name) else {
             return;
         };
-        let Ok(clip) = wav_clip(&bytes, ini.wav_linear != 0) else {
-            return;
-        };
+        let clip = wav_clip(&bytes, ini.wav_linear != 0).unwrap_or(Clip {
+            wav: bytes,
+            loop_start: None,
+            byte_rate: 0,
+        });
         if let Some(handle) = self.start(&clip, looped, CHANNEL_WAV, 0) {
             self.waves.insert(key, handle);
         }
@@ -373,9 +416,11 @@ impl Sound {
         let Ok(bytes) = resources.read("WAV", &name) else {
             return;
         };
-        let Ok(clip) = wav_clip(&bytes, ini.wav_linear != 0) else {
-            return;
-        };
+        let clip = wav_clip(&bytes, ini.wav_linear != 0).unwrap_or(Clip {
+            wav: bytes,
+            loop_start: None,
+            byte_rate: 0,
+        });
         Self::stop_handle(self.se.take(), 0);
         self.se = self.start(&clip, false, CHANNEL_SE, 0);
     }
@@ -423,7 +468,8 @@ impl Sound {
         let entry = *self.koe_tables[&archive]
             .iter()
             .find(|item| item.id == entry)?;
-        let bytes = game_fs::read(&path).ok()?;
+        let len = entry.end.saturating_sub(entry.position) as usize;
+        let bytes = game_fs::read_range(&path, u64::from(entry.position), len).ok()?;
         let pcm = decode_koe_entry(&bytes, entry).ok()?;
         Some(pcm_clip(entry.rate, 1, &pcm))
     }
@@ -435,8 +481,22 @@ impl Sound {
             &format!("{}/V/{archive:03}", ini.koe_dir),
             &name,
         )
-        .or_else(|| find_file(&self.game_root, &ini.koe_dir, &name))?;
-        wav_clip(&game_fs::read(path).ok()?, ini.koe_linear != 0).ok()
+        .or_else(|| find_file(&self.game_root, &ini.koe_dir, &name))
+        .or_else(|| {
+            let short = format!("{entry:04}.WAV");
+            find_file(
+                &self.game_root,
+                &format!("{}/{archive:02}", ini.koe_dir),
+                &short,
+            )
+            .or_else(|| find_file(&self.game_root, &format!("DAT/{archive:02}"), &short))
+        })?;
+        let bytes = game_fs::read(path).ok()?;
+        Some(wav_clip(&bytes, ini.koe_linear != 0).unwrap_or(Clip {
+            wav: bytes,
+            loop_start: None,
+            byte_rate: 0,
+        }))
     }
 
     // ---- movie ------------------------------------------------------------------
@@ -539,19 +599,36 @@ pub fn wav_clip(bytes: &[u8], linear: bool) -> Result<Clip> {
         let body = at + 8;
         let end = body.saturating_add(size).min(bytes.len());
         if id == b"fmt " && end - body >= 16 {
+            let format_tag = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
             let channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
             let rate =
                 u32::from_le_bytes(bytes[body + 4..body + 8].try_into().expect("four bytes"));
             let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
-            format = Some((channels, rate, bits));
+            format = Some((format_tag, channels, rate, bits));
         } else if id == b"data" {
             data = Some(&bytes[body..end]);
             break;
         }
         at = body + size + (size & 1);
     }
-    let (channels, rate, bits) = format.context("avg32: WAVE file has no fmt chunk")?;
+    let (format_tag, channels, rate, bits) = format.context("avg32: WAVE file has no fmt chunk")?;
     let data = data.context("avg32: WAVE file has no data chunk")?;
+    if format_tag == 0x0055 {
+        // MPEG Layer 3 wrapped in a RIFF WAVE container (Windows ACM).
+        // Pass the raw MP3 payload directly so Kira/Symphonia decodes it cleanly.
+        return Ok(Clip {
+            wav: data.to_vec(),
+            loop_start: None,
+            byte_rate: 0,
+        });
+    }
+    if format_tag != 1 {
+        return Ok(Clip {
+            wav: bytes.to_vec(),
+            loop_start: None,
+            byte_rate: 0,
+        });
+    }
     if bits == 8 && linear {
         let pcm: Vec<i16> = data.iter().map(|byte| linear_sample(*byte)).collect();
         return Ok(pcm_clip(rate, channels, &pcm));
@@ -601,24 +678,33 @@ pub fn wrap_pcm_as_wav(
 }
 
 fn read_koe_table(path: &Path) -> Result<Vec<KoeEntry>> {
-    let bytes = game_fs::read(path)?;
-    if bytes.len() < 32 || &bytes[0..6] != b"KOEPAC" {
+    let file_len = game_fs::file_len(path)?;
+    if file_len < 32 {
         bail!("avg32: {} is not a KOEPAC archive", path.display());
     }
-    let count = le_u32(&bytes, 16)? as usize;
-    let rate = match le_u32(&bytes, 24)? {
+    let header = game_fs::read_range(path, 0, 32)?;
+    if &header[0..6] != b"KOEPAC" {
+        bail!("avg32: {} is not a KOEPAC archive", path.display());
+    }
+    let count = le_u32(&header, 16)? as usize;
+    let rate = match le_u32(&header, 24)? {
         0 => 22_050,
         rate => rate,
     };
     if count == 0 || count >= 1024 {
         bail!("avg32: KOEPAC entry count {count} is out of range");
     }
+    let table_len = count * 8;
+    if 32 + table_len as u64 > file_len {
+        bail!("avg32: KOEPAC entry table exceeds file size");
+    }
+    let table = game_fs::read_range(path, 32, table_len)?;
     let mut entries = Vec::with_capacity(count);
     for index in 0..count {
-        let at = 32 + index * 8;
-        let id = i16::from_le_bytes([bytes[at], bytes[at + 1]]);
-        let blocks = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
-        let position = le_u32(&bytes, at + 4)?;
+        let at = index * 8;
+        let id = i16::from_le_bytes([table[at], table[at + 1]]);
+        let blocks = u16::from_le_bytes([table[at + 2], table[at + 3]]);
+        let position = le_u32(&table, at + 4)?;
         entries.push(KoeEntry {
             id: i32::from(id),
             blocks: usize::from(blocks),
@@ -627,7 +713,7 @@ fn read_koe_table(path: &Path) -> Result<Vec<KoeEntry>> {
             end: 0,
         });
     }
-    let file_end = bytes.len() as u32;
+    let file_end = u32::try_from(file_len).unwrap_or(u32::MAX);
     for index in 0..count {
         entries[index].end = entries
             .get(index + 1)
@@ -636,18 +722,17 @@ fn read_koe_table(path: &Path) -> Result<Vec<KoeEntry>> {
     Ok(entries)
 }
 
-/// The KOEPAC DPCM voice decoder.
+/// The KOEPAC DPCM voice decoder (operates on the slice starting at `entry.position`).
 fn decode_koe_entry(bytes: &[u8], entry: KoeEntry) -> Result<Vec<i16>> {
-    let table_at = entry.position as usize;
     let mut sizes = Vec::with_capacity(entry.blocks);
     for block in 0..entry.blocks {
-        let at = table_at + block * 2;
+        let at = block * 2;
         let pair = bytes
             .get(at..at + 2)
             .context("avg32: truncated KOE block table")?;
         sizes.push(usize::from(u16::from_le_bytes([pair[0], pair[1]])));
     }
-    let data_at = table_at + entry.blocks * 2;
+    let data_at = entry.blocks * 2;
     let total: usize = sizes.iter().sum();
     if total > (entry.end.saturating_sub(entry.position)) as usize {
         bail!(
@@ -1000,5 +1085,26 @@ mod tests {
         wav.splice(data_at..data_at, extra);
         let clip = wav_clip(&wav, true).unwrap();
         assert!(clip.wav.len() > 44);
+    }
+
+    #[test]
+    fn wav_parser_extracts_mp3_in_wav_payload() {
+        let mp3_payload = [0xffu8, 0xfb, 0x92, 0xc4, 0x00, 0x01, 0x02, 0x03];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + mp3_payload.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&0x0055u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&0u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(mp3_payload.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&mp3_payload);
+        let clip = wav_clip(&wav, false).unwrap();
+        assert_eq!(clip.wav, mp3_payload);
     }
 }

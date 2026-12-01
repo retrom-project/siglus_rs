@@ -10,8 +10,6 @@
 //! separate video code path.
 
 use std::time::Duration;
-#[cfg(not(target_os = "horizon"))]
-use web_time::Instant;
 
 #[cfg(not(target_os = "horizon"))]
 use anyhow::Context;
@@ -209,9 +207,9 @@ pub struct MoviePlayer {
     #[cfg(not(target_os = "horizon"))]
     next_frame: usize,
     #[cfg(not(target_os = "horizon"))]
-    interval: Duration,
+    interval_ms: u64,
     #[cfg(not(target_os = "horizon"))]
-    due: Instant,
+    due_ms: u64,
     #[cfg(not(target_os = "horizon"))]
     looped: bool,
     #[cfg(not(target_os = "horizon"))]
@@ -234,6 +232,7 @@ impl MoviePlayer {
         looped: bool,
         rect: Rect,
         gfx: &mut PdtManager,
+        now_ms: u64,
     ) -> Result<Option<Self>> {
         #[cfg(not(target_os = "horizon"))]
         {
@@ -245,23 +244,24 @@ impl MoviePlayer {
             } else {
                 rect
             };
+            let interval_ms = (movie.frame_interval.as_millis() as u64).max(1);
             let mut player = Self {
                 frames: movie.video_frames.clone(),
                 decoder: CinepakDecoder::new(),
                 next_frame: 0,
-                interval: movie.frame_interval,
-                due: Instant::now(),
+                interval_ms,
+                due_ms: now_ms,
                 looped,
                 active: true,
                 rect,
             };
             player.show_next(gfx)?;
-            player.due = Instant::now() + player.interval;
+            player.due_ms = now_ms.saturating_add(player.interval_ms);
             Ok(Some(player))
         }
         #[cfg(target_os = "horizon")]
         {
-            let _ = (movie, looped, rect, gfx);
+            let _ = (movie, looped, rect, gfx, now_ms);
             Ok(None)
         }
     }
@@ -284,21 +284,21 @@ impl MoviePlayer {
         }
     }
 
-    pub fn tick(&mut self, gfx: &mut PdtManager) -> Result<()> {
+    pub fn tick(&mut self, gfx: &mut PdtManager, now_ms: u64) -> Result<()> {
         #[cfg(not(target_os = "horizon"))]
         {
-            if !self.active || Instant::now() < self.due {
+            if !self.active || now_ms < self.due_ms {
                 return Ok(());
             }
             self.show_next(gfx)?;
-            self.due += self.interval;
-            if self.due < Instant::now() {
-                self.due = Instant::now() + self.interval;
+            self.due_ms = self.due_ms.saturating_add(self.interval_ms);
+            if self.due_ms < now_ms {
+                self.due_ms = now_ms.saturating_add(self.interval_ms);
             }
         }
         #[cfg(target_os = "horizon")]
         {
-            let _ = gfx;
+            let _ = (gfx, now_ms);
         }
         Ok(())
     }
@@ -319,11 +319,7 @@ impl MoviePlayer {
             .decode_frame(&self.frames[self.next_frame], None)
             .map_err(|err| anyhow::anyhow!("avg32: failed to decode FMV frame: {err}"))
             .with_context(|| format!("FMV frame {}", self.next_frame))?;
-        let rgba = expand_to_rgba(&frame);
-        let mut buffer = PdtBuffer::new(frame.width as usize, frame.height as usize);
-        for (index, pixel) in rgba.chunks_exact(4).enumerate() {
-            buffer.set_pixel(index, [pixel[0], pixel[1], pixel[2]]);
-        }
+        let buffer = frame_to_pdt_buffer(&frame);
         gfx.stretch_from(
             &buffer,
             Rect::new(0, 0, frame.width as i32 - 1, frame.height as i32 - 1),
@@ -336,30 +332,27 @@ impl MoviePlayer {
 }
 
 #[cfg(not(target_os = "horizon"))]
-fn expand_to_rgba(frame: &CinepakFrame) -> Vec<u8> {
+fn frame_to_pdt_buffer(frame: &CinepakFrame) -> PdtBuffer {
     let pixels = frame.pixels();
     let count = (frame.width as usize) * (frame.height as usize);
-    let mut rgba = vec![0u8; count * 4];
+    let mut buffer = PdtBuffer::new(frame.width as usize, frame.height as usize);
     match frame.pixel_format {
         CinepakPixelFormat::Rgb24 => {
             for index in 0..count {
-                rgba[index * 4] = pixels[index * 3];
-                rgba[index * 4 + 1] = pixels[index * 3 + 1];
-                rgba[index * 4 + 2] = pixels[index * 3 + 2];
-                rgba[index * 4 + 3] = 255;
+                buffer.set_pixel(
+                    index,
+                    [pixels[index * 3], pixels[index * 3 + 1], pixels[index * 3 + 2]],
+                );
             }
         }
         CinepakPixelFormat::Gray8 => {
             for index in 0..count {
-                let luminance = pixels[index];
-                rgba[index * 4] = luminance;
-                rgba[index * 4 + 1] = luminance;
-                rgba[index * 4 + 2] = luminance;
-                rgba[index * 4 + 3] = 255;
+                let lum = pixels[index];
+                buffer.set_pixel(index, [lum, lum, lum]);
             }
         }
     }
-    rgba
+    buffer
 }
 
 #[cfg(test)]
