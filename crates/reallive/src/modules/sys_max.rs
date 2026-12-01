@@ -489,7 +489,11 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         }
         1620 => machine.store = -1,
         // EDITBOX_*_GET: key events of text boxes.
-        1712..=1715 => machine.store = 0,
+        1712..=1715 => {
+            let slot = (opcode - 1712) as usize;
+            let triggered = std::mem::take(&mut machine.sys.ui.editbox_events[slot]);
+            machine.store = i32::from(triggered);
+        }
         // SET_SYSTEM_FLAG_UNREADJUMP / _SYSBTNHIDE
         2060 | 2061 => {
             let value = machine.int_param(command, 0)?;

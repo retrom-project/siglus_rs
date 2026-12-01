@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, ScaleFont, point};
 
 /// One glyph as an 8-bit coverage map relative to the pen position on the
 /// baseline.
@@ -23,7 +23,7 @@ pub struct Glyph {
 }
 
 pub struct FontSet {
-    faces: Vec<FontVec>,
+    faces: Vec<FontArc>,
     cache: HashMap<(char, u32, bool), Option<Rc<Glyph>>>,
 }
 
@@ -35,6 +35,7 @@ impl std::fmt::Debug for FontSet {
 
 /// Fonts tried in order; the first that loads becomes primary and the
 /// others are fallbacks.
+#[cfg(not(target_arch = "wasm32"))]
 const CANDIDATES: &[&str] = &[
     // macOS
     "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
@@ -63,7 +64,38 @@ const CANDIDATES: &[&str] = &[
     "romfs:/font.ttf",
 ];
 
-fn load_faces(bytes: Vec<u8>) -> Vec<FontVec> {
+fn load_faces_static(bytes: &'static [u8]) -> Vec<FontArc> {
+    if bytes.starts_with(b"ttcf") {
+        let faces: Vec<FontRef<'static>> = (0..8)
+            .filter_map(|index| FontRef::try_from_slice_and_index(bytes, index).ok())
+            .collect();
+        let preferred = faces
+            .iter()
+            .position(|face| face.glyph_id('あ').0 != 0)
+            .unwrap_or(0);
+        faces
+            .into_iter()
+            .nth(preferred)
+            .map(FontArc::new)
+            .into_iter()
+            .collect()
+    } else {
+        FontRef::try_from_slice(bytes)
+            .ok()
+            .map(FontArc::new)
+            .into_iter()
+            .collect()
+    }
+}
+
+fn load_faces(bytes: Vec<u8>) -> Vec<FontArc> {
+    if !bytes.starts_with(b"ttcf") {
+        return FontVec::try_from_vec(bytes)
+            .ok()
+            .map(FontArc::new)
+            .into_iter()
+            .collect();
+    }
     // Collections: take the first face that has kana, else the first.
     let faces: Vec<FontVec> = (0..8)
         .filter_map(|index| FontVec::try_from_vec_and_index(bytes.clone(), index).ok())
@@ -72,7 +104,12 @@ fn load_faces(bytes: Vec<u8>) -> Vec<FontVec> {
         .iter()
         .position(|face| face.glyph_id('あ').0 != 0)
         .unwrap_or(0);
-    faces.into_iter().nth(preferred).into_iter().collect()
+    faces
+        .into_iter()
+        .nth(preferred)
+        .map(FontArc::new)
+        .into_iter()
+        .collect()
 }
 
 impl FontSet {
@@ -94,22 +131,28 @@ impl FontSet {
     /// separator) followed by the system CJK fonts.
     pub fn load_system() -> Self {
         let mut faces = Vec::new();
+        for bytes in game_fs::static_host_fonts() {
+            faces.extend(load_faces_static(bytes));
+        }
         for bytes in game_fs::host_fonts() {
             faces.extend(load_faces(bytes.as_ref().clone()));
         }
-        if let Some(paths) = std::env::var_os("REALLIVE_FONT") {
-            for path in std::env::split_paths(&paths) {
-                if let Ok(bytes) = game_fs::read(&path) {
-                    faces.extend(load_faces(bytes));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(paths) = std::env::var_os("REALLIVE_FONT") {
+                for path in std::env::split_paths(&paths) {
+                    if let Ok(bytes) = game_fs::read(&path) {
+                        faces.extend(load_faces(bytes));
+                    }
                 }
             }
-        }
-        for path in CANDIDATES.iter().chain(game_fs::ANDROID_CJK_FONTS) {
-            if faces.len() >= 4 {
-                break;
-            }
-            if let Ok(bytes) = game_fs::read(path) {
-                faces.extend(load_faces(bytes));
+            for path in CANDIDATES.iter().chain(game_fs::ANDROID_CJK_FONTS) {
+                if faces.len() >= 4 {
+                    break;
+                }
+                if let Ok(bytes) = game_fs::read(path) {
+                    faces.extend(load_faces(bytes));
+                }
             }
         }
         Self {
@@ -122,7 +165,7 @@ impl FontSet {
         self.faces.is_empty()
     }
 
-    fn face_for(&self, character: char) -> Option<&FontVec> {
+    fn face_for(&self, character: char) -> Option<&FontArc> {
         self.faces
             .iter()
             .find(|face| face.glyph_id(character).0 != 0)

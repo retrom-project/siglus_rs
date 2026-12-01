@@ -63,6 +63,44 @@ fn find_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
+/// Locates `Gameexe.ini` or a renamed root `*.ini` containing `#`-directives.
+fn find_gameexe_ini(root: &Path) -> Option<PathBuf> {
+    if let Some(exact) = find_case_insensitive(root, "Gameexe.ini") {
+        return Some(exact);
+    }
+    let mut candidates: Vec<PathBuf> = game_fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".ini") && lower != "setup.ini" && lower != "save.ini"
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().find(|path| {
+        let head = game_fs::read_head(path, 8192);
+        if head.is_empty() {
+            return false;
+        }
+        let directives = head
+            .split(|&b| b == b'\n')
+            .filter(|line| {
+                let trimmed = line
+                    .iter()
+                    .copied()
+                    .skip_while(|b| b.is_ascii_whitespace())
+                    .collect::<Vec<_>>();
+                trimmed.starts_with(b"#")
+            })
+            .count();
+        directives >= 2
+    })
+}
+
 /// `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the game root is
 /// the usual fallback.
 fn find_archive(root: &Path, gameexe: &Gameexe) -> Option<PathBuf> {
@@ -102,7 +140,7 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     pub fn open(options: EngineOptions) -> Result<Self> {
         let root = options.root.clone();
-        let ini = find_case_insensitive(&root, "Gameexe.ini")
+        let ini = find_gameexe_ini(&root)
             .with_context(|| format!("reallive: no Gameexe.ini in {}", root.display()))?;
         let configured = options.nls.unwrap_or_default();
         let gameexe = Gameexe::open(&ini, configured)?;
@@ -169,11 +207,16 @@ impl Engine {
                     machine.push_long_op(Box::new(menu));
                 }
                 Request::SettingsDialog(index) => {
-                    machine.note_unimplemented(format!("settings dialog {index}"));
+                    let dialog = crate::ui::SettingsDialog::new(machine, index);
+                    machine.push_long_op(Box::new(dialog));
                 }
                 Request::OpenFile(path) => self.files_to_open.push(path),
             }
         }
+        machine
+            .sys
+            .ui
+            .handle_inputs(machine.sys.input.mouse, &mut machine.sys.input.events);
         if let Some(mut polled) = machine.sys.polled_buttons.take() {
             polled.update(&mut machine.sys);
             machine.sys.polled_buttons = Some(polled);
@@ -229,6 +272,41 @@ impl Engine {
         frame
     }
 
+    /// Writes the current RGBA8 frame into `rgba`, reusing its allocation and
+    /// skipping redundant full-frame clones when manual draw mode is idle.
+    pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
+        let gfx = &mut self.machine.sys.gfx;
+        let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
+        let refresh = std::mem::take(&mut gfx.refresh_requested);
+        if !manual || refresh || gfx.transition_frame.is_some() || self.shown.is_none() {
+            self.shown = Some(crate::screen::compose(&mut self.machine.sys));
+        }
+        if let Some(frame) = &self.shown {
+            if rgba.len() != frame.rgba.len() {
+                rgba.resize(frame.rgba.len(), 0);
+            }
+            rgba.copy_from_slice(&frame.rgba);
+        }
+    }
+
+    pub fn has_save_progress(&self) -> bool {
+        crate::save::has_any_save(&self.machine)
+    }
+
+    pub fn persist(&mut self) {
+        if self.has_save_progress() {
+            let _ = crate::save::save_global(&self.machine);
+        }
+    }
+
+    pub fn set_host_volume(&mut self, volume: f64) {
+        self.machine.sys.sound.set_host_volume(volume);
+    }
+
+    pub fn set_host_paused(&mut self, paused: bool) {
+        self.machine.sys.sound.set_host_paused(paused);
+    }
+
     pub fn finished(&self) -> bool {
         self.machine.halted || self.machine.sys.quit_requested
     }
@@ -237,7 +315,15 @@ impl Engine {
     pub fn waiting_for_input(&self) -> bool {
         matches!(
             self.machine.current_long_op().map(|op| op.name()),
-            Some("pause" | "select" | "select_objbtn" | "slot menu" | "system menu" | "name entry")
+            Some(
+                "pause"
+                    | "select"
+                    | "select_objbtn"
+                    | "slot menu"
+                    | "system menu"
+                    | "name entry"
+                    | "settings dialog"
+            )
         )
     }
 }

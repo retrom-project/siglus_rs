@@ -266,35 +266,53 @@ enum ArchiveKind {
     Ovk,
 }
 
-/// A voice archive `zNNNN.{koe,nwk,ovk}`: sample number → (offset, length).
+/// A voice archive `zNNNN.{koe,nwk,ovk}`: sample number → (offset, param, byte_len).
 #[derive(Debug)]
 struct VoiceArchive {
     path: PathBuf,
     kind: ArchiveKind,
-    entries: HashMap<i32, (usize, usize)>,
+    entries: HashMap<i32, (usize, usize, usize)>,
 }
 
 impl VoiceArchive {
     fn open(path: &Path) -> Result<Self> {
-        let bytes =
-            game_fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let file_len = game_fs::file_len(path)
+            .with_context(|| format!("failed to stat {}", path.display()))?
+            as usize;
+        let header = game_fs::read_range(path, 0, 32)
+            .with_context(|| format!("failed to read {}", path.display()))?;
         let extension = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let mut entries = HashMap::new();
-        let kind = if bytes.starts_with(b"KOEPAC") {
-            let count = le_u32(&bytes, 0x10)? as usize;
-            let rate = match le_u32(&bytes, 0x18)? {
+        let kind = if header.starts_with(b"KOEPAC") {
+            let count = le_u32(&header, 0x10)? as usize;
+            let rate = match le_u32(&header, 0x18)? {
                 0 => 22_050,
                 rate => rate,
             };
+            let table = game_fs::read_range(path, 0x20, count.saturating_mul(8))
+                .with_context(|| format!("failed to read KOEPAC table {}", path.display()))?;
+            let mut raw_entries = Vec::with_capacity(count);
             for i in 0..count {
-                let at = 0x20 + i * 8;
-                let number = i32::from(le_u16(&bytes, at)?);
-                let blocks = usize::from(le_u16(&bytes, at + 2)?);
-                let offset = le_u32(&bytes, at + 4)? as usize;
-                entries.insert(number, (offset, blocks));
+                let at = i * 8;
+                let number = i32::from(le_u16(&table, at)?);
+                let blocks = usize::from(le_u16(&table, at + 2)?);
+                let offset = le_u32(&table, at + 4)? as usize;
+                raw_entries.push((number, blocks, offset));
+            }
+            let mut offsets: Vec<usize> = raw_entries.iter().map(|(_, _, o)| *o).collect();
+            offsets.sort_unstable();
+            offsets.dedup();
+            for (number, blocks, offset) in raw_entries {
+                let end = offsets
+                    .iter()
+                    .copied()
+                    .find(|&next| next > offset)
+                    .unwrap_or(file_len)
+                    .min(file_len);
+                entries.insert(number, (offset, blocks, end.saturating_sub(offset)));
             }
             ArchiveKind::Koepac { rate }
         } else {
@@ -303,13 +321,17 @@ impl VoiceArchive {
             } else {
                 (ArchiveKind::Nwk, 12)
             };
-            let count = le_u32(&bytes, 0)? as usize;
+            let count = le_u32(&header, 0)? as usize;
+            let table = game_fs::read_range(path, 4, count.saturating_mul(entry))
+                .with_context(|| format!("failed to read voice table {}", path.display()))?;
             for i in 0..count {
-                let at = 4 + i * entry;
-                let length = le_u32(&bytes, at)? as usize;
-                let offset = le_u32(&bytes, at + 4)? as usize;
-                let number = le_u32(&bytes, at + 8)? as i32;
-                entries.insert(number, (offset, length));
+                let at = i * entry;
+                let length = le_u32(&table, at)? as usize;
+                let offset = le_u32(&table, at + 4)? as usize;
+                let number = le_u32(&table, at + 8)? as i32;
+                if offset.saturating_add(length) <= file_len {
+                    entries.insert(number, (offset, length, length));
+                }
             }
             kind
         };
@@ -321,19 +343,13 @@ impl VoiceArchive {
     }
 
     fn decode(&self, sample: i32) -> Result<Pcm> {
-        let &(offset, length) = self.entries.get(&sample).with_context(|| {
+        let &(offset, param, byte_len) = self.entries.get(&sample).with_context(|| {
             format!("reallive: voice {sample} is not in {}", self.path.display())
         })?;
-        let bytes = game_fs::read(&self.path)?;
+        let bytes = game_fs::read_range(&self.path, offset as u64, byte_len)?;
         match self.kind {
-            ArchiveKind::Koepac { rate } => decode_koepac(&bytes, offset, length, rate),
-            ArchiveKind::Nwk | ArchiveKind::Ovk => {
-                let data = bytes
-                    .get(offset..offset + length)
-                    .context("reallive: voice entry outside its archive")?
-                    .to_vec();
-                decode(data)
-            }
+            ArchiveKind::Koepac { rate } => decode_koepac(&bytes, 0, param, rate),
+            ArchiveKind::Nwk | ArchiveKind::Ovk => decode(bytes),
         }
     }
 }
@@ -479,6 +495,8 @@ pub struct Sound {
     koe_volume: Ramp,
     /// `SEVOLSET` and friends.
     se_volume: Ramp,
+    host_volume: f64,
+    host_paused: bool,
     voices: HashMap<i32, VoiceArchive>,
     cache: HashMap<(Kind, String), Pcm>,
     /// Last applied device volumes, to avoid redundant updates.
@@ -560,6 +578,8 @@ impl Sound {
             wav_volume: [Ramp::fixed(255); WAV_CHANNELS],
             koe_volume: Ramp::fixed(255),
             se_volume: Ramp::fixed(255),
+            host_volume: 1.0,
+            host_paused: false,
             wav_names: std::array::from_fn(|_| (String::new(), false)),
             voices: HashMap::new(),
             cache: HashMap::new(),
@@ -569,6 +589,37 @@ impl Sound {
 
     pub fn silent() -> Self {
         Self::new(&Gameexe::default(), false)
+    }
+
+    pub fn set_host_volume(&mut self, volume: f64) {
+        self.host_volume = volume.clamp(0.0, 1.0);
+        self.applied.clear();
+    }
+
+    pub fn set_host_paused(&mut self, paused: bool) {
+        if self.host_paused == paused {
+            return;
+        }
+        self.host_paused = paused;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let voices = self
+                .bgm
+                .iter_mut()
+                .chain(self.wav.iter_mut().flatten())
+                .chain(self.koe.iter_mut())
+                .chain(self.se.iter_mut())
+                .chain(self.movie.iter_mut());
+            for voice in voices {
+                if let Some(handle) = voice.handle.as_mut() {
+                    if paused {
+                        handle.pause(Tween::default());
+                    } else if voice.paused_at.is_none() {
+                        handle.resume(Tween::default());
+                    }
+                }
+            }
+        }
     }
 
     pub fn has_device(&self) -> bool {
@@ -615,7 +666,11 @@ impl Sound {
             if fade_in > 0 {
                 settings = settings.fade_in_tween(tween(fade_in));
             }
-            manager.play(data.with_settings(settings)).ok()
+            let mut handle = manager.play(data.with_settings(settings)).ok()?;
+            if self.host_paused {
+                handle.pause(Tween::default());
+            }
+            Some(handle)
         });
         #[cfg(target_os = "horizon")]
         let handle = None;
@@ -1031,7 +1086,7 @@ impl Sound {
         if index == channel::BGM && settings.bgm_koe_fade && self.koe_playing(now) {
             volume *= f64::from(settings.bgm_koe_fade_vol.clamp(0, 255)) / 255.0;
         }
-        volume
+        volume * self.host_volume
     }
 
     /// Called once per frame: starts queued music, applies volume ramps.
@@ -1075,6 +1130,8 @@ impl Sound {
                 ));
             }
             wanted.push(self.volume_of(settings, channel::KOE, now, self.koe_volume.value(now)));
+            wanted.push(self.volume_of(settings, channel::SE, now, self.se_volume.value(now)));
+            wanted.push(self.volume_of(settings, channel::BGM, now, 255));
             if wanted == self.applied {
                 return;
             }
@@ -1088,6 +1145,13 @@ impl Sound {
                 set(&mut self.wav[c], wanted[1 + c]);
             }
             set(&mut self.koe, wanted[1 + WAV_CHANNELS]);
+            let se_vol = wanted[2 + WAV_CHANNELS];
+            for voice in &mut self.se {
+                if let Some(handle) = voice.handle.as_mut() {
+                    handle.set_volume(se_vol, tween(30));
+                }
+            }
+            set(&mut self.movie, wanted[3 + WAV_CHANNELS]);
             self.applied = wanted;
         }
     }
@@ -1176,5 +1240,27 @@ mod tests {
         ramp.retarget(1000, 0, 1000);
         assert_eq!(ramp.value(1500), 128);
         assert_eq!(ramp.value(2000), 0);
+    }
+
+    #[test]
+    fn voice_archive_decodes_koepac_via_range_reads() {
+        let path = std::env::temp_dir().join(format!("reallive-koe-{}.koe", std::process::id()));
+        let mut archive = vec![0u8; 0x20 + 8];
+        archive[0..6].copy_from_slice(b"KOEPAC");
+        archive[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        archive[0x18..0x1c].copy_from_slice(&22_050u32.to_le_bytes());
+        let data_offset = archive.len() as u32;
+        archive[0x20..0x22].copy_from_slice(&7u16.to_le_bytes());
+        archive[0x22..0x24].copy_from_slice(&1u16.to_le_bytes());
+        archive[0x24..0x28].copy_from_slice(&data_offset.to_le_bytes());
+        // 1 block of size 0 (silent 0x400 samples).
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        game_fs::write(&path, &archive).unwrap();
+
+        let va = VoiceArchive::open(&path).unwrap();
+        let pcm = va.decode(7).unwrap();
+        assert_eq!(pcm.rate, 22_050);
+        assert_eq!(pcm.samples.len(), 0x400);
+        let _ = game_fs::remove_file(&path);
     }
 }

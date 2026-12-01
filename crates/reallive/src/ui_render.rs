@@ -92,8 +92,81 @@ fn draw_backlog(sys: &mut System, frame: &mut Surface, page: usize) {
     );
 }
 
+fn fill_rect(frame: &mut Surface, rect: Rect, colour: [u8; 3]) {
+    let rect = rect.intersect(&frame.rect());
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            let at = ((y * frame.width + x) * 4) as usize;
+            frame.rgba[at] = colour[0];
+            frame.rgba[at + 1] = colour[1];
+            frame.rgba[at + 2] = colour[2];
+            frame.rgba[at + 3] = 255;
+        }
+    }
+}
+
+fn stroke_rect(frame: &mut Surface, rect: Rect, colour: [u8; 3]) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    fill_rect(frame, Rect::new(rect.x, rect.y, rect.w, 1), colour);
+    fill_rect(
+        frame,
+        Rect::new(rect.x, rect.bottom() - 1, rect.w, 1),
+        colour,
+    );
+    fill_rect(frame, Rect::new(rect.x, rect.y, 1, rect.h), colour);
+    fill_rect(
+        frame,
+        Rect::new(rect.right() - 1, rect.y, 1, rect.h),
+        colour,
+    );
+}
+
+fn draw_inputs(sys: &mut System, frame: &mut Surface) {
+    if sys.ui.inputs.is_empty() {
+        return;
+    }
+    let focused = sys.ui.focused_input;
+    let inputs: Vec<(i32, crate::ui::InputBox)> = sys
+        .ui
+        .inputs
+        .iter()
+        .map(|(&id, input)| (id, input.clone()))
+        .collect();
+    for (id, input) in inputs {
+        let (x1, y1, x2, y2) = input.rect;
+        let lx = x1.min(x2);
+        let ty = y1.min(y2);
+        let w = (x1 - x2).abs().max(24);
+        let h = (y1 - y2).abs().max(20);
+        let rect = Rect::new(lx, ty, w, h);
+        let bg = input.background.map(|c| c.clamp(0, 255) as u8);
+        let fg = input.foreground.map(|c| c.clamp(0, 255) as u8);
+        let fg = if fg == bg { TEXT } else { fg };
+        fill_rect(frame, rect, bg);
+        stroke_rect(
+            frame,
+            rect,
+            if focused == Some(id) { HIGHLIGHT } else { DIM },
+        );
+        let size = if input.font_size > 0 {
+            input.font_size.clamp(10, (h - 4).max(10))
+        } else {
+            (h - 6).clamp(12, 24)
+        };
+        let mut label = input.text;
+        if focused == Some(id) {
+            label.push('_');
+        }
+        let ty_text = ty + ((h - size) / 2).max(2);
+        text(sys, frame, &label, lx + 4, ty_text, size, fg);
+    }
+}
+
 /// Draws the active dialog (if any) and records its hit rectangles.
 pub fn draw_overlay(sys: &mut System, frame: &mut Surface) {
+    draw_inputs(sys, frame);
     if let Some(page) = sys.text.backlog_view {
         draw_backlog(sys, frame, page);
     }

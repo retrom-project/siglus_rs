@@ -36,7 +36,6 @@ pub enum KeySource {
 #[derive(Debug)]
 pub struct Archive {
     path: PathBuf,
-    data: Vec<u8>,
     entries: BTreeMap<i32, Source>,
     cache: RefCell<HashMap<i32, Rc<Scenario>>>,
     xor2: Option<Xor2Key>,
@@ -47,20 +46,26 @@ pub struct Archive {
 impl Archive {
     /// Opens `SEEN.TXT` (it may be missing when only loose files exist).
     pub fn open(path: &Path, regname: &str, nls: Nls) -> Result<Self> {
-        let data = if game_fs::is_file(path) {
-            game_fs::read(path).with_context(|| format!("failed to read {}", path.display()))?
-        } else {
-            Vec::new()
-        };
         let mut entries = BTreeMap::new();
-        if data.len() >= TOC_ENTRIES * 8 {
-            for index in 0..TOC_ENTRIES {
-                let at = index * 8;
-                let offset = u32::from_le_bytes(data[at..at + 4].try_into().expect("4")) as usize;
-                let length =
-                    u32::from_le_bytes(data[at + 4..at + 8].try_into().expect("4")) as usize;
-                if offset != 0 && offset + length <= data.len() {
-                    entries.insert(index as i32, Source::Packed { offset, length });
+        if game_fs::is_file(path) {
+            let file_len = game_fs::file_len(path)
+                .with_context(|| format!("failed to stat {}", path.display()))?
+                as usize;
+            let toc_len = TOC_ENTRIES * 8;
+            if file_len >= toc_len {
+                let toc = game_fs::read_range(path, 0, toc_len)
+                    .with_context(|| format!("failed to read TOC of {}", path.display()))?;
+                if toc.len() >= toc_len {
+                    for index in 0..TOC_ENTRIES {
+                        let at = index * 8;
+                        let offset =
+                            u32::from_le_bytes(toc[at..at + 4].try_into().expect("4")) as usize;
+                        let length =
+                            u32::from_le_bytes(toc[at + 4..at + 8].try_into().expect("4")) as usize;
+                        if offset != 0 && offset.saturating_add(length) <= file_len {
+                            entries.insert(index as i32, Source::Packed { offset, length });
+                        }
+                    }
                 }
             }
         }
@@ -84,7 +89,6 @@ impl Archive {
         }
         let mut archive = Self {
             path: path.to_path_buf(),
-            data,
             entries,
             cache: RefCell::new(HashMap::new()),
             xor2: None,
@@ -95,12 +99,32 @@ impl Archive {
         Ok(archive)
     }
 
+    fn raw_head(&self, number: i32, max_bytes: usize) -> Result<Vec<u8>> {
+        match self
+            .entries
+            .get(&number)
+            .ok_or_else(|| anyhow!("reallive: SEEN{number:04} does not exist"))?
+        {
+            Source::Packed { offset, length } => {
+                game_fs::read_range(&self.path, *offset as u64, (*length).min(max_bytes))
+                    .with_context(|| format!("failed to read header of SEEN{number:04}"))
+            }
+            Source::Loose(path) => game_fs::read_range(path, 0, max_bytes)
+                .with_context(|| format!("failed to read header of {}", path.display())),
+        }
+    }
+
     fn select_xor2_key(&mut self, regname: &str) {
         let needs = self.entries.keys().take(8).any(|&number| {
-            self.raw(number)
-                .ok()
-                .and_then(|data| Header::parse(&data).ok())
-                .is_some_and(|header| header.uses_xor2)
+            self.raw_head(number, 8).ok().is_some_and(|head| {
+                head.len() >= 8
+                    && i32::from_le_bytes(head[0..4].try_into().expect("4"))
+                        == crate::scenario::HEADER_SIZE as i32
+                    && matches!(
+                        i32::from_le_bytes(head[4..8].try_into().expect("4")),
+                        110002 | 1110002
+                    )
+            })
         });
         if !needs {
             return;
@@ -110,15 +134,28 @@ impl Archive {
             self.key_source = KeySource::Known;
             return;
         }
-        let codes: Vec<Vec<u8>> = self
-            .entries
-            .keys()
-            .filter_map(|&number| {
-                let data = self.raw(number).ok()?;
-                Header::parse(&data).ok()?.decompress(&data).ok()
-            })
-            .collect();
-        match compression::derive_xor2_key(&codes) {
+        // Try deriving from the first 16 scenarios first to keep on-demand
+        // startup reads bounded; fall back to the full archive only if needed.
+        let derive_from = |numbers: &[i32]| -> Option<Xor2Key> {
+            let codes: Vec<Vec<u8>> = numbers
+                .iter()
+                .filter_map(|&number| {
+                    let data = self.raw(number).ok()?;
+                    Header::parse(&data).ok()?.decompress(&data).ok()
+                })
+                .collect();
+            compression::derive_xor2_key(&codes)
+        };
+        let all_numbers: Vec<i32> = self.entries.keys().copied().collect();
+        let initial_count = all_numbers.len().min(16);
+        let derived = derive_from(&all_numbers[..initial_count]).or_else(|| {
+            if all_numbers.len() > initial_count {
+                derive_from(&all_numbers)
+            } else {
+                None
+            }
+        });
+        match derived {
             Some(key) => {
                 self.xor2 = Some(key);
                 self.key_source = KeySource::Derived;
@@ -154,7 +191,10 @@ impl Archive {
             .get(&number)
             .ok_or_else(|| anyhow!("reallive: SEEN{number:04} does not exist"))?
         {
-            Source::Packed { offset, length } => Ok(self.data[*offset..offset + length].to_vec()),
+            Source::Packed { offset, length } => {
+                game_fs::read_range(&self.path, *offset as u64, *length)
+                    .with_context(|| format!("failed to read SEEN{number:04}"))
+            }
             Source::Loose(path) => {
                 game_fs::read(path).with_context(|| format!("failed to read {}", path.display()))
             }
@@ -176,13 +216,15 @@ impl Archive {
         Ok(scenario)
     }
 
-    /// The encoding named by RLdev metadata in any scenario.
+    /// The encoding named by RLdev metadata in sampled scenarios.
     pub fn probable_encoding(&self) -> Option<Nls> {
-        self.entries.keys().find_map(|&number| {
-            Header::parse(&self.raw(number).ok()?)
-                .ok()?
-                .rldev_encoding
-                .filter(|nls| *nls != Nls::Sjis)
+        self.entries.keys().take(16).find_map(|&number| {
+            let head = self.raw_head(number, 4096).ok()?;
+            let header = match Header::parse(&head) {
+                Ok(h) => h,
+                Err(_) => Header::parse(&self.raw(number).ok()?).ok()?,
+            };
+            header.rldev_encoding.filter(|nls| *nls != Nls::Sjis)
         })
     }
 }
