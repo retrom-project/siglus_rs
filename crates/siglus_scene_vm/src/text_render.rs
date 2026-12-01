@@ -2498,6 +2498,12 @@ pub fn embedded_default_font_available() -> bool {
     embedded_font::EMBEDDED_DEFAULT_FONT.is_some()
 }
 
+/// Raw bytes of the compile-time embedded Noto Sans SC font, shared zero-copy
+/// with the other engines linked into `game_launcher`.
+pub fn embedded_default_font_bytes() -> &'static [u8] {
+    DEFAULT_FONT_BYTES
+}
+
 pub fn embedded_default_font_names() -> &'static [&'static str] {
     if embedded_default_font_available() {
         embedded_font::EMBEDDED_DEFAULT_FONT_ALIASES

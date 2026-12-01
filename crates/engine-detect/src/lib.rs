@@ -85,7 +85,7 @@ pub fn detect_game_root(root: impl AsRef<Path>) -> io::Result<GameLayout> {
         ));
     }
     let mut layout = GameLayout {
-        gameexe_ini: find_case_insensitive(&root, "Gameexe.ini"),
+        gameexe_ini: find_gameexe_ini(&root),
         gameexe_dat: find_case_insensitive(&root, "Gameexe.dat"),
         scene_pck: find_case_insensitive(&root, "Scene.pck"),
         seen_archive: None,
@@ -225,22 +225,32 @@ fn foldname(gameexe: &[u8]) -> Option<(String, String)> {
 }
 
 fn classify_seen_archive(path: &Path) -> EngineKind {
-    let Ok(data) = game_fs::read(path) else {
+    let Ok(total) = game_fs::file_len(path) else {
         return EngineKind::Unknown;
     };
-    if data.starts_with(AVG32_ARCHIVE_MAGIC) {
+    if total >= AVG32_ARCHIVE_MAGIC.len() as u64
+        && game_fs::read_range(path, 0, AVG32_ARCHIVE_MAGIC.len())
+            .is_ok_and(|head| head.as_slice() == AVG32_ARCHIVE_MAGIC)
+    {
         return EngineKind::Avg32;
     }
-    if data.len() >= REALLIVE_TOC_ENTRIES * 8 {
+    let toc_len = REALLIVE_TOC_ENTRIES * 8;
+    if total >= toc_len as u64 {
+        let Ok(toc) = game_fs::read_range(path, 0, toc_len) else {
+            return EngineKind::Unknown;
+        };
         let mut valid = 0;
         for index in 0..REALLIVE_TOC_ENTRIES {
             let at = index * 8;
-            let offset = u32_at(&data, at) as usize;
-            let length = u32_at(&data, at + 4) as usize;
-            if offset == 0 || length < 4 || offset.saturating_add(length) > data.len() {
+            let offset = u64::from(u32_at(&toc, at));
+            let length = u64::from(u32_at(&toc, at + 4));
+            if offset == 0 || length < 4 || offset.saturating_add(length) > total {
                 continue;
             }
-            if !REALLIVE_HEADER_SIZES.contains(&u32_at(&data, offset)) {
+            let Ok(head) = game_fs::read_range(path, offset, 4) else {
+                return EngineKind::Unknown;
+            };
+            if !REALLIVE_HEADER_SIZES.contains(&u32_at(&head, 0)) {
                 return EngineKind::Unknown;
             }
             valid += 1;
@@ -307,6 +317,60 @@ fn find_file(directory: &Path, accept: impl Fn(&str, &[u8]) -> bool) -> Option<P
             .filter(|head| accept(&name, head))
             .map(|_| path)
     })
+}
+
+/// Finds `Gameexe.ini`, or a renamed AVG32/RealLive `.ini` configuration file
+/// (used by localized patches that ship e.g. `<name>_cn.ini` beside a patched
+/// executable) by inspecting `#`-directives at the start of root `.ini` files.
+pub fn find_gameexe_ini(directory: &Path) -> Option<PathBuf> {
+    if let Some(standard) = find_case_insensitive(directory, "Gameexe.ini") {
+        return Some(standard);
+    }
+    let mut entries: Vec<_> = game_fs::read_dir(directory).ok()?.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+    for entry in entries {
+        if !entry.is_file() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !lower.ends_with(".ini") || lower == "setup.ini" || lower == "save.ini" {
+            continue;
+        }
+        let path = entry.path();
+        let head = game_fs::read_head(&path, 8192);
+        if looks_like_gameexe_ini(&head) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn looks_like_gameexe_ini(bytes: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b"#DIRC.",
+        b"#FOLDNAME.",
+        b"#SEEN_START",
+        b"#SEEN_SRT",
+        b"#SAVENAME",
+        b"#SAVETITLE",
+        b"#CAPTION",
+        b"#REGNAME",
+        b"#WAKUPDT",
+    ];
+    let mut hits = 0usize;
+    for line in bytes.split(|&b| b == b'\n') {
+        let line = trim_ascii(line);
+        if MARKERS
+            .iter()
+            .any(|marker| strip_prefix_ignore_case(line, marker).is_some())
+        {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Resolves a relative path one component at a time, ignoring ASCII case.
@@ -437,6 +501,13 @@ mod tests {
         dir.write("Gameexe.ini", b"");
         dir.write("SEEN001.TXT", b"TPC32\0\0\0");
         assert_eq!(detect(&dir.0).unwrap(), EngineKind::Avg32);
+
+        let dir = TempDir::new("avg32renamed-ini");
+        dir.write("custom_cn.ini", b"#CAPTION=\"Title\"\n#DIRC.TXT=\"DAT\"=P:\"SEEN.TXT\"\n#SEEN_START=001\n");
+        dir.write("DAT/SEEN.TXT", b"PACL\0\0\0\0");
+        let layout = detect_game_root(&dir.0).unwrap();
+        assert_eq!(layout.kind, EngineKind::Avg32);
+        assert!(layout.gameexe_ini.unwrap().ends_with("custom_cn.ini"));
     }
 
     #[test]
