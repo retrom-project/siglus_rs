@@ -76,6 +76,10 @@ export async function create(options) {
       revision++;
     };
     let present = () => {};
+    let hasSaveProgress = false;
+    const refreshProgress = () => {
+      if (!isSiglus && game) hasSaveProgress = Boolean(game.has_save_progress());
+    };
     if (isSiglus) {
       canvas.getContext("webgl2", {preserveDrawingBuffer: true, alpha: false, antialias: false});
       const renderer = await RetromRenderer.create(canvas);
@@ -84,6 +88,7 @@ export async function create(options) {
       const ctx = canvas.getContext("2d", {alpha: false});
       if (!ctx) throw new Error("SIGLUS_CANVAS_2D_UNAVAILABLE");
       game = await RetromFramebufferGame.create(engine, options.nls ?? "auto");
+      refreshProgress();
       let imageData = null;
       present = () => {
         const w = game.width(), h = game.height();
@@ -137,20 +142,27 @@ export async function create(options) {
       lastFrameAt = now;
       return dt;
     };
+    const runStep = async dt => {
+      const exited = await game.step(dt);
+      if (!stopped) {
+        present();
+        refreshProgress();
+      }
+      return exited;
+    };
     const tick = () => {
       if (stopped || paused) return;
       const dt = stepDelta();
-      void serial(() => game.step(dt)).then(exited => {
-        if (!stopped) present();
+      void serial(() => runStep(dt)).then(exited => {
         frames++;
         if (stopped || paused) return;
         if (exited) {void onExit?.(); return;}
         request = requestAnimationFrame(tick);
       }).catch(fail);
     };
-    await serial(() => game.step(stepDelta())); present(); frames++; request = requestAnimationFrame(tick);
+    await serial(() => runStep(stepDelta())); frames++; request = requestAnimationFrame(tick);
     const progress = () => {
-      if (!isSiglus) return Boolean(game?.has_save_progress());
+      if (!isSiglus) return hasSaveProgress;
       const visit = path => store.list(path).some(child => {
         const name = path + "/" + child;
         return store.exists(name) ? /(?:^|\/)\d+\.sav$/i.test(name) && store.size(name) > 0 : visit(name);
@@ -161,7 +173,11 @@ export async function create(options) {
       frames: () => frames,
       status: () => ({progress: progress(), revision: String(revision), changed: revision !== acknowledged}),
       acknowledge: captured => {if (String(revision) === captured) acknowledged = revision;},
-      export: () => serial(async () => {await game.persist(); return {snapshot: await store.export(), revision: String(revision)};}),
+      export: () => serial(async () => {
+        await game.persist();
+        refreshProgress();
+        return {snapshot: await store.export(), revision: String(revision)};
+      }),
       pause: async () => {
         if (stopped || paused) return;
         paused = true; lastFrameAt = null; cancelAnimationFrame(request); await audio.pause();

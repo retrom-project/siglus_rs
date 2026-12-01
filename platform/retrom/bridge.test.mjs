@@ -63,7 +63,7 @@ async function fixture(failure, hooks = {}) {
       width() {return 2;} height() {return 2;}
       frame_ptr() {return 4;} frame_len() {return 16;}
       cursor_visible() {return true;}
-      has_save_progress() {return Boolean(hooks.progress);}
+      has_save_progress() {return hooks.hasProgress ? Boolean(hooks.hasProgress()) : Boolean(hooks.progress);}
       async step(dt) {calls.push("fb:step:" + (dt > 0)); return hooks.step ? await hooks.step() : false;}
       persist() {calls.push("persist");} stop() {calls.push("stop"); hooks.stop?.();}
       free() {calls.push("free");} paused(v) {calls.push("paused:" + v);}
@@ -188,14 +188,37 @@ test("shutdown still releases Wasm and audio when stopping the engine throws", a
   assert.equal(f.context.AudioContext, f.AudioContext);
 });
 
-test("framebuffer engines render via 2D canvas, track native save progress, and forward pause/volume/PageUp", async () => {
-  const hooks = {progress: false}, f = await fixture(undefined, hooks);
+test("framebuffer engines render via 2D canvas, track native save progress safely across JSPI suspension, and forward pause/volume/PageUp", async () => {
+  let resumeStep, inStep = false;
+  let stepCount = 0;
+  const hooks = {
+    progress: false,
+    step() {
+      stepCount++;
+      if (stepCount === 2) {
+        inStep = true;
+        return new Promise(resolve => {resumeStep = () => {inStep = false; resolve(false);};});
+      }
+    },
+    hasProgress() {
+      if (inStep) throw new Error("recursive use of an object detected");
+      return hooks.progress;
+    },
+  }, f = await fixture(undefined, hooks);
   const session = await f.create({engine: "avg32", nls: "gbk", language: undefined});
   assert.equal(f.calls[0], "fb:create:avg32:gbk");
   assert.equal(f.drawn.length, 1);
   assert.deepEqual(f.drawn[0].slice(0, 4), [10, 20, 30, 255]);
   assert.equal(session.status().progress, false);
+  // Trigger next rAF step which suspends in JSPI, then poll status() concurrently.
+  f.frame();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(inStep, true);
+  assert.equal(session.status().progress, false);
   hooks.progress = true;
+  resumeStep();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(session.status().progress, true);
   f.events.get("keydown")({type: "keydown", code: "PageUp", key: "PageUp", preventDefault() {}});
   session.volume(0.5);
