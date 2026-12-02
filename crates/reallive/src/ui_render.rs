@@ -176,29 +176,38 @@ pub fn draw_overlay(sys: &mut System, frame: &mut Surface) {
     let (w, h) = (frame.width, frame.height);
     let size = (h / 26).clamp(12, 28);
     let row_h = size * 3 / 2;
+    let title_lines: Vec<String> = overlay
+        .title
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let header_rows = title_lines.len().max(1) as i32;
     let visible = overlay.rows.len().min(10);
     let box_w = (w * 3 / 4).max(200).min(w);
-    let box_h = row_h * (visible as i32 + 2) + size;
+    let box_h = row_h * (visible as i32 + header_rows + 1) + size;
     let bx = (w - box_w) / 2;
     let by = ((h - box_h) / 2).max(0);
     darken(frame, Rect::new(bx, by, box_w, box_h), 190);
-    let title = overlay.title.clone();
-    text(
-        sys,
-        frame,
-        &title,
-        bx + size,
-        by + size / 2,
-        size,
-        HIGHLIGHT,
-    );
+    for (i, line) in title_lines.iter().enumerate() {
+        text(
+            sys,
+            frame,
+            line,
+            bx + size,
+            by + size / 2 + i as i32 * row_h,
+            size,
+            HIGHLIGHT,
+        );
+    }
     overlay.hit_rects.clear();
     let first = overlay
         .scroll
         .min(overlay.rows.len().saturating_sub(visible));
     for (slot, index) in (first..first + visible).enumerate() {
         let row = overlay.rows[index].clone();
-        let y = by + row_h * (slot as i32 + 1) + size / 2;
+        let y = by + row_h * (slot as i32 + header_rows) + size / 2;
         let rect = Rect::new(bx + size / 2, y - size / 4, box_w - size, row_h);
         if index == overlay.selected {
             darken(frame, rect, 120);
