@@ -600,12 +600,19 @@ pub fn draw_buttons(sys: &mut System, frame: &mut Surface) {
     }
 }
 
+/// Address of a foreground button object (top-level or child inside a Parent object).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ButtonTarget {
+    slot: usize,
+    child: Option<usize>,
+}
+
 /// `select_objbtn(group)`: waits for a click on a button object.
 #[derive(Debug)]
 pub struct ObjectButtonSelect {
     group: i32,
     cancelable: bool,
-    hovered: Option<(usize, i32)>,
+    hovered: Option<(ButtonTarget, i32, i32)>,
     pressed: bool,
 }
 
@@ -619,57 +626,126 @@ impl ObjectButtonSelect {
         }
     }
 
-    fn buttons(&self, sys: &mut System) -> Vec<(usize, i32, Rect)> {
+    fn buttons(&self, sys: &mut System) -> Vec<(ButtonTarget, i32, i32, Rect)> {
         group_buttons(sys, self.group)
     }
 
-    fn set_state(sys: &mut System, slot: usize, state: i32) {
-        set_button_state(sys, slot, state);
+    fn set_visual(sys: &mut System, target: ButtonTarget, visual: i32) {
+        set_button_visual(sys, target, visual);
     }
 }
 
-/// Button objects of a group, topmost first: (object slot, button number,
-/// bounds).
-fn group_buttons(sys: &mut System, group: i32) -> Vec<(usize, i32, Rect)> {
+/// Button objects of a group (including child objects inside `ObjectData::Parent`),
+/// topmost first: `(target, button number, se profile, screen bounds)`.
+fn group_buttons(sys: &mut System, group: i32) -> Vec<(ButtonTarget, i32, i32, Rect)> {
     let now = sys.now();
     let gfx = &mut sys.gfx;
-    let mut out = Vec::new();
+    let mut entries: Vec<(ButtonTarget, i32, i32, Rect, (i32, i32, i32, usize, usize))> =
+        Vec::new();
     for (slot, object) in gfx.fg.iter().enumerate() {
         let Some(object) = object else { continue };
-        let b = &object.params.button;
-        if b.is_button == 0 || b.group != group || !object.params.visible {
+        if !object.params.visible {
             continue;
         }
-        let bounds = object.bounds(now, &mut gfx.fonts, &gfx.colours, (0, 0));
-        out.push((slot, b.number, bounds));
+        let p = &object.params;
+        let b = &p.button;
+        if b.is_button != 0 && b.group == group && b.state == 0 {
+            let bounds = object.bounds(now, &mut gfx.fonts, &gfx.colours, (0, 0));
+            entries.push((
+                ButtonTarget { slot, child: None },
+                b.number,
+                b.se,
+                bounds,
+                (p.z_order, p.z_layer, p.z_depth, slot, 0),
+            ));
+        }
+        if let Some(crate::object::ObjectData::Parent(children)) = &object.data {
+            let (ax, ay) = p.adjust_sum();
+            let parent_off = (p.x + ax, p.y + ay);
+            for (ci, child) in children.iter().enumerate() {
+                let Some(child) = child else { continue };
+                if !child.params.visible {
+                    continue;
+                }
+                let cb = &child.params.button;
+                if cb.is_button == 0 || cb.group != group || cb.state != 0 {
+                    continue;
+                }
+                let bounds = child.bounds(now, &mut gfx.fonts, &gfx.colours, parent_off);
+                entries.push((
+                    ButtonTarget {
+                        slot,
+                        child: Some(ci),
+                    },
+                    cb.number,
+                    cb.se,
+                    bounds,
+                    (p.z_order, p.z_layer, p.z_depth, slot, ci + 1),
+                ));
+            }
+        }
     }
-    out.sort_by_key(|&(slot, ..)| {
-        let p = &gfx.fg[slot].as_ref().expect("present").params;
-        std::cmp::Reverse((p.z_order, p.z_layer, p.z_depth, slot))
-    });
-    out
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.4));
+    entries
+        .into_iter()
+        .map(|(target, number, se, bounds, _)| (target, number, se, bounds))
+        .collect()
 }
 
-fn set_button_state(sys: &mut System, slot: usize, state: i32) {
-    if let Some(object) = sys.gfx.fg.get_mut(slot).and_then(Option::as_mut) {
-        object.params.button.state = state;
+fn set_button_visual(sys: &mut System, target: ButtonTarget, visual: i32) {
+    let Some(object) = sys.gfx.fg.get_mut(target.slot).and_then(Option::as_mut) else {
+        return;
+    };
+    match target.child {
+        None => object.params.button.visual = visual,
+        Some(ci) => {
+            if let Some(crate::object::ObjectData::Parent(children)) = &mut object.data
+                && let Some(child) = children.get_mut(ci).and_then(Option::as_mut)
+            {
+                child.params.button.visual = visual;
+            }
+        }
+    }
+}
+
+fn play_button_se(sys: &mut System, profile: i32, event: &str, default_se: i32) {
+    let key = format!("BTNOBJ.SE.{:03}.{event}", profile.max(0));
+    let se = sys.gameexe.int(&key).unwrap_or(default_se);
+    if se >= 0 {
+        sys.play_se(se);
     }
 }
 
 /// `select_btnobjstart`..`select_btnobjend`: a button-object selection
 /// the script polls (`select_btnobjnow_hit`, `select_btnobjnow_decide`)
 /// instead of waiting for it.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PolledButtons {
     pub group: i32,
-    hovered: Option<(usize, i32)>,
+    hovered: Option<(ButtonTarget, i32, i32)>,
     /// The button held down, and whether with the right button.
     pushed: Option<(i32, bool)>,
-    /// A click on a button not yet collected by `now_decide`, and whether
-    /// it was a right click.
+    /// A click (`>= 0`) or cancel (`-1`) not yet collected by `now_decide`,
+    /// and whether it was a right click.
     decided: Option<(i32, bool)>,
     /// `select_btnobjstart_with_right_click`: right clicks work buttons too.
     pub right_click: bool,
+    /// Optional 2nd parameter of `select_btnobjstart(group, cancel_mod)`:
+    /// `>= 0` allows right-click / Escape cancellation (reporting `-1`).
+    pub cancel_mod: i32,
+}
+
+impl Default for PolledButtons {
+    fn default() -> Self {
+        Self {
+            group: 0,
+            hovered: None,
+            pushed: None,
+            decided: None,
+            right_click: false,
+            cancel_mod: -1,
+        }
+    }
 }
 
 impl PolledButtons {
@@ -680,33 +756,60 @@ impl PolledButtons {
         }
     }
 
+    /// Resets transient push/decide/hover state while keeping polling active
+    /// (`select_btnobjinit(group)` inside a polling loop).
+    pub fn reset(&mut self, sys: &mut System) {
+        if let Some((target, _, _)) = self.hovered.take() {
+            set_button_visual(sys, target, 0);
+        }
+        self.pushed = None;
+        self.decided = None;
+    }
+
     /// Per frame: hover highlighting and clicks.
     pub fn update(&mut self, sys: &mut System) {
         let buttons = group_buttons(sys, self.group);
         let (mx, my) = sys.input.mouse;
         let hit = buttons
             .iter()
-            .find(|(_, _, r)| mx >= r.x && my >= r.y && mx < r.right() && my < r.bottom())
-            .map(|&(slot, number, _)| (slot, number));
+            .find(|(_, _, _, r)| mx >= r.x && my >= r.y && mx < r.right() && my < r.bottom())
+            .map(|&(target, number, se, _)| (target, number, se));
         if hit != self.hovered {
-            if let Some((slot, _)) = self.hovered {
-                set_button_state(sys, slot, 0);
+            if let Some((target, _, _)) = self.hovered {
+                set_button_visual(sys, target, 0);
             }
-            if let Some((slot, _)) = hit {
-                sys.play_se(0);
-                set_button_state(sys, slot, 1);
+            if let Some((target, _, se)) = hit {
+                play_button_se(sys, se, "HIT", 0);
+                set_button_visual(sys, target, 1);
             }
             self.hovered = hit;
         }
-        let Some((slot, number)) = hit else {
-            self.pushed = None;
-            return;
-        };
-        if self.pushed.is_some_and(|(n, _)| n != number) {
+        if let Some((_, number, _)) = hit {
+            if self.pushed.is_some_and(|(n, _)| n != number) {
+                self.pushed = None;
+            }
+        } else {
             self.pushed = None;
         }
         let mut rest = Vec::new();
         for event in std::mem::take(&mut sys.input.events) {
+            if !self.right_click
+                && self.cancel_mod >= 0
+                && matches!(
+                    event,
+                    InputEvent::Press(Button::Right) | InputEvent::KeyDown(Key::Escape)
+                )
+            {
+                if self.decided.is_none() {
+                    self.pushed = None;
+                    self.decided = Some((-1, false));
+                }
+                continue;
+            }
+            let Some((target, number, se)) = hit else {
+                rest.push(event);
+                continue;
+            };
             let right = match event {
                 InputEvent::Press(Button::Left) | InputEvent::Release(Button::Left) => false,
                 InputEvent::Press(Button::Right) | InputEvent::Release(Button::Right)
@@ -720,11 +823,12 @@ impl PolledButtons {
                 }
             };
             if matches!(event, InputEvent::Press(_)) {
-                set_button_state(sys, slot, 2);
+                set_button_visual(sys, target, if right { 3 } else { 2 });
+                play_button_se(sys, se, "PUSH", -1);
                 self.pushed = Some((number, right));
             } else if self.decided.is_none() {
-                set_button_state(sys, slot, 1);
-                sys.play_se(1);
+                set_button_visual(sys, target, 1);
+                play_button_se(sys, se, "DECIDE", 1);
                 self.pushed = None;
                 self.decided = Some((number, right));
             }
@@ -733,7 +837,7 @@ impl PolledButtons {
     }
 
     pub fn hovered(&self) -> i32 {
-        self.hovered.map_or(-1, |(_, number)| number)
+        self.hovered.map_or(-1, |(_, number, _)| number)
     }
 
     /// The button held down (`None`: either mouse button, else only the
@@ -745,21 +849,22 @@ impl PolledButtons {
         }
     }
 
-    /// Collects a click (`None`: with either button), or -1.
+    /// Collects a click (`>= 0`) or cancel (`-1`), or `-2` when nothing has
+    /// been decided yet (matching RealLive `select_btnobjnow_decide`).
     pub fn take_decided(&mut self, right: Option<bool>) -> i32 {
         match self.decided {
-            Some((number, r)) if right.is_none_or(|want| want == r) => {
+            Some((number, r)) if number < 0 || right.is_none_or(|want| want == r) => {
                 self.decided = None;
                 number
             }
-            _ => -1,
+            _ => -2,
         }
     }
 
     /// Returns the highlighted button to normal.
     pub fn finish(&mut self, sys: &mut System) {
-        if let Some((slot, _)) = self.hovered.take() {
-            set_button_state(sys, slot, 0);
+        if let Some((target, _, _)) = self.hovered.take() {
+            set_button_visual(sys, target, 0);
         }
     }
 }
@@ -771,15 +876,15 @@ impl LongOp for ObjectButtonSelect {
         let (mx, my) = sys.input.mouse;
         let hit = buttons
             .iter()
-            .find(|(_, _, r)| mx >= r.x && my >= r.y && mx < r.right() && my < r.bottom())
-            .map(|&(slot, number, _)| (slot, number));
+            .find(|(_, _, _, r)| mx >= r.x && my >= r.y && mx < r.right() && my < r.bottom())
+            .map(|&(target, number, se, _)| (target, number, se));
         if hit != self.hovered {
-            if let Some((slot, _)) = self.hovered {
-                Self::set_state(sys, slot, 0);
+            if let Some((target, _, _)) = self.hovered {
+                Self::set_visual(sys, target, 0);
             }
-            if let Some((slot, _)) = hit {
-                sys.play_se(0);
-                Self::set_state(sys, slot, 1);
+            if let Some((target, _, se)) = hit {
+                play_button_se(sys, se, "HIT", 0);
+                Self::set_visual(sys, target, 1);
             }
             self.hovered = hit;
         }
@@ -790,21 +895,22 @@ impl LongOp for ObjectButtonSelect {
             match event {
                 InputEvent::Press(Button::Left) => {
                     self.pressed = true;
-                    if let Some((slot, _)) = hit {
-                        Self::set_state(sys, slot, 2);
+                    if let Some((target, _, se)) = hit {
+                        Self::set_visual(sys, target, 2);
+                        play_button_se(sys, se, "PUSH", -1);
                     }
                 }
                 InputEvent::Release(Button::Left) => {
                     self.pressed = false;
-                    if let Some((slot, number)) = hit {
-                        Self::set_state(sys, slot, 0);
-                        result = Some(number);
+                    if let Some((target, number, se)) = hit {
+                        Self::set_visual(sys, target, 0);
+                        result = Some((number, se));
                     }
                 }
                 InputEvent::Press(Button::Right) | InputEvent::KeyDown(Key::Escape)
                     if self.cancelable =>
                 {
-                    result = Some(-1);
+                    result = Some((-1, -1));
                 }
                 other => rest.push(other),
             }
@@ -814,12 +920,12 @@ impl LongOp for ObjectButtonSelect {
         }
         sys.input.events = rest;
         match result {
-            Some(number) => {
+            Some((number, se)) => {
                 if number >= 0 {
-                    sys.play_se(1);
+                    play_button_se(sys, se, "DECIDE", 1);
                 }
-                if let Some((slot, _)) = self.hovered {
-                    Self::set_state(sys, slot, 0);
+                if let Some((target, _, _)) = self.hovered {
+                    Self::set_visual(sys, target, 0);
                 }
                 machine.store = number;
                 Ok(true)
@@ -830,5 +936,96 @@ impl LongOp for ObjectButtonSelect {
 
     fn name(&self) -> &'static str {
         "select_objbtn"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::gameexe::Gameexe;
+    use crate::object::{Object, ObjectData};
+    use crate::system::SystemOptions;
+
+    fn test_system() -> System {
+        let exe = Gameexe::parse(
+            "#BTNOBJ.SE.000.HIT = -1\n\
+             #BTNOBJ.SE.000.PUSH = -1\n\
+             #BTNOBJ.SE.000.DECIDE = -1\n",
+        );
+        System::new(
+            Rc::new(exe),
+            PathBuf::new(),
+            SystemOptions {
+                virtual_clock: true,
+                audio: false,
+                persist: false,
+                save_dir: None,
+                nls: crate::nls::Nls::Sjis,
+                fonts: false,
+            },
+        )
+    }
+
+    #[test]
+    fn polled_buttons_handles_parent_children_cancel_and_reset() {
+        let mut sys = test_system();
+
+        let mut enabled_child = Object::new(ObjectData::Rect(Rect::new(0, 0, 80, 30)));
+        enabled_child.params.visible = true;
+        enabled_child.params.x = 10;
+        enabled_child.params.y = 20;
+        enabled_child.params.button.is_button = 1;
+        enabled_child.params.button.group = 3;
+        enabled_child.params.button.number = 7;
+
+        let mut disabled_child = Object::new(ObjectData::Rect(Rect::new(0, 0, 80, 30)));
+        disabled_child.params.visible = true;
+        disabled_child.params.x = 100;
+        disabled_child.params.y = 20;
+        disabled_child.params.button.is_button = 1;
+        disabled_child.params.button.group = 3;
+        disabled_child.params.button.number = 8;
+        disabled_child.params.button.state = 1;
+
+        let mut parent = Object::new(ObjectData::Parent(vec![
+            Some(enabled_child),
+            Some(disabled_child),
+        ]));
+        parent.params.visible = true;
+        parent.params.x = 100;
+        parent.params.y = 200;
+        sys.gfx.fg[10] = Some(parent);
+
+        let mut polled = PolledButtons::new(3);
+        polled.cancel_mod = 2;
+        assert_eq!(polled.take_decided(None), -2);
+
+        // Disabled child (state == 1) is ignored.
+        sys.input.mouse = (220, 230);
+        polled.update(&mut sys);
+        assert_eq!(polled.hovered(), -1);
+
+        // Hover & click enabled child at (100+10..190, 200+20..250).
+        sys.input.mouse = (130, 230);
+        sys.input.push(InputEvent::Press(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.hovered(), 7);
+        assert_eq!(polled.pushed(None), 7);
+        assert_eq!(polled.take_decided(None), -2);
+
+        sys.input.push(InputEvent::Release(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), 7);
+        assert_eq!(polled.take_decided(None), -2);
+
+        // Reset keeps polling active; right-click on empty space cancels with -1.
+        polled.reset(&mut sys);
+        sys.input.mouse = (10, 10);
+        sys.input.push(InputEvent::Press(Button::Right));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), -1);
     }
 }

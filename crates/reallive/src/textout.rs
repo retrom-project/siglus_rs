@@ -711,7 +711,9 @@ impl LongOp for PauseOp {
         }
         sys.input.events = rest;
         // Right click / Escape: the menu.
-        if !done && sys.input.take_press(Button::Right) {
+        if !done
+            && (sys.input.take_press(Button::Right) || sys.input.take_key(Key::Escape))
+        {
             if crate::modules::menu::invoke_cancel_call(machine)? {
                 return Ok(false);
             }
@@ -722,8 +724,8 @@ impl LongOp for PauseOp {
         if sys.should_fast_forward() {
             done = true;
         }
-        // Skip mode fast-forwards through text already read.
-        if sys.syscom.skip_mode && sys.text.kidoku_read() {
+        // Skip mode fast-forwards through read text (or all text when skip_unread is on).
+        if sys.syscom.skip_mode && (sys.text.kidoku_read() || sys.settings.skip_unread) {
             done = true;
         }
         if sys.settings.auto_mode {

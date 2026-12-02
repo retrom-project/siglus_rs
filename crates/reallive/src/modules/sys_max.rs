@@ -756,6 +756,16 @@ fn ids(machine: &mut Machine, command: &Command, count: i32) -> Result<std::ops:
 pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
     let opcode = command.op.opcode;
     match opcode {
+        // RealLiveMax inline text pause (wait for click/advance without
+        // clearing the window; scripts follow with `par` or `msgClear`).
+        48 => {
+            return Ok(crate::modules::msg::pause(
+                machine,
+                crate::textout::PauseKind::Spause,
+            ));
+        }
+        // System-call screen capture / restore brackets used around #CANCELCALL.
+        100 | 101 => {}
         // INTERRUPT_CHANGE(scenario, entrypoint)
         122 => {
             let scene = machine.int_param(command, 0)?;
@@ -827,7 +837,7 @@ pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
         // from a routine the system called.
         304..=306 => {
             machine.return_from_farcall()?;
-            machine.sys.in_menu = false;
+            machine.sys.pop_menu_ui();
             return Ok(Next::Jumped);
         }
         // GET_EXCALL_MOD / GET_LOADCALL_MOD / GET_EXAFTERCALL_MOD
@@ -858,18 +868,28 @@ pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
                 machine.note_unimplemented(format!("PCMPLAY {name}: {error:#}"));
             }
         }
-        // MsgBox(title, text) with OK, Yes/No, Yes/No/Cancel buttons.
+        // MESSAGEBOX_OK (400), MESSAGEBOX_YESNO (402), MESSAGEBOX_YESNOCANCEL (403).
         400 | 402 | 403 => {
-            let title = machine.str_param(command, 0)?;
-            let message = match command.params.get(1) {
-                Some(param) if param.value.is_string() => machine.str_param(command, 1)?,
-                Some(_) => machine.int_param(command, 1)?.to_string(),
-                None => String::new(),
+            let (title, message) = if command.params.len() >= 2 {
+                let title = machine.str_param(command, 0)?;
+                let message = match command.params.get(1) {
+                    Some(param) if param.value.is_string() => machine.str_param(command, 1)?,
+                    Some(_) => machine.int_param(command, 1)?.to_string(),
+                    None => String::new(),
+                };
+                (title, message)
+            } else {
+                let message = match command.params.first() {
+                    Some(param) if param.value.is_string() => machine.str_param(command, 0)?,
+                    Some(_) => machine.int_param(command, 0)?.to_string(),
+                    None => String::new(),
+                };
+                (String::new(), message)
             };
             let buttons: &[(&str, i32)] = match opcode {
-                400 => &[("OK", 1)],
-                402 => &[("はい", 1), ("いいえ", 0)],
-                _ => &[("はい", 1), ("いいえ", 0), ("キャンセル", -1)],
+                400 => &[("OK", 0)],
+                402 => &[("はい", 0), ("いいえ", 1)],
+                _ => &[("はい", 0), ("いいえ", 1), ("キャンセル", 2)],
             };
             let op = crate::ui::MessageBox::with_buttons(title, message, buttons);
             machine.push_long_op(Box::new(op));

@@ -78,11 +78,50 @@ struct SteppedDecoder {
     video_done: bool,
 }
 
+/// Returns true if the leading bytes look like a decodable MPEG-1/2 stream
+/// rather than an unsupported container such as WMV/ASF, AVI, MP4, or Ogg.
+fn is_mpeg_stream(head: &[u8]) -> bool {
+    if head.len() < 4 {
+        return false;
+    }
+    // Reject known non-MPEG container signatures up front so on-demand Range
+    // I/O never downloads tens of megabytes of an unsupported WMV/AVI/MP4 file.
+    const ASF_GUID: [u8; 16] = [
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
+        0x6C,
+    ];
+    if head.starts_with(&ASF_GUID)
+        || head.starts_with(b"RIFF")
+        || head.starts_with(b"OggS")
+        || head.get(4..8) == Some(b"ftyp")
+    {
+        return false;
+    }
+    if siglus_assets::mpeg2::find_sequence_header(head).is_some() {
+        return true;
+    }
+    // Check for MPEG Program Stream pack header (00 00 01 BA) or PES video/audio start code.
+    head.windows(4).any(|w| {
+        w[0] == 0
+            && w[1] == 0
+            && w[2] == 1
+            && matches!(w[3], 0xBA | 0xBB | 0xB3 | 0xC0..=0xEF)
+    })
+}
+
 impl SteppedDecoder {
     fn open(path: &Path) -> Self {
-        let (per_frame, size) = stream_info(path);
-        let audio_file = game_fs::open(path).ok();
-        let video_file = game_fs::open(path).ok();
+        let (per_frame, size, supported) = stream_info(path);
+        let audio_file = if supported {
+            game_fs::open(path).ok()
+        } else {
+            None
+        };
+        let video_file = if supported {
+            game_fs::open(path).ok()
+        } else {
+            None
+        };
         let video_done = video_file.is_none();
         let audio_done = audio_file.is_none();
         Self {
@@ -280,10 +319,13 @@ impl std::fmt::Debug for Movie {
     }
 }
 
-/// Frame duration and picture size from the sequence header (decoded
-/// frames are padded to whole macroblocks).
-fn stream_info(path: &Path) -> (f64, Option<(i32, i32)>) {
+/// Frame duration, picture size, and whether the file is a decodable MPEG-1/2
+/// stream (decoded frames are padded to whole macroblocks).
+fn stream_info(path: &Path) -> (f64, Option<(i32, i32)>, bool) {
     let head = game_fs::read_head(path, 64 * 1024);
+    if !is_mpeg_stream(&head) {
+        return (1000.0 / 29.97, None, false);
+    }
     let header = siglus_assets::mpeg2::find_sequence_header(&head);
     let duration = header
         .as_ref()
@@ -292,6 +334,7 @@ fn stream_info(path: &Path) -> (f64, Option<(i32, i32)>) {
     (
         duration,
         header.map(|h| (i32::from(h.width), i32::from(h.height))),
+        true,
     )
 }
 
@@ -299,7 +342,10 @@ fn stream_info(path: &Path) -> (f64, Option<(i32, i32)>) {
 fn spawn_video(path: PathBuf, stop: Arc<AtomicBool>) -> Receiver<VideoFrame> {
     let (tx, rx) = sync_channel(4);
     std::thread::spawn(move || {
-        let (per_frame, size) = stream_info(&path);
+        let (per_frame, size, supported) = stream_info(&path);
+        if !supported {
+            return;
+        }
         let Ok(mut file) = game_fs::open(&path) else {
             return;
         };
@@ -337,6 +383,10 @@ fn spawn_video(path: PathBuf, stop: Arc<AtomicBool>) -> Receiver<VideoFrame> {
 fn spawn_audio(path: PathBuf, stop: Arc<AtomicBool>) -> Receiver<Option<Pcm>> {
     let (tx, rx) = sync_channel(1);
     std::thread::spawn(move || {
+        if !is_mpeg_stream(&game_fs::read_head(&path, 64 * 1024)) {
+            let _ = tx.send(None);
+            return;
+        }
         let Ok(mut file) = game_fs::open(&path) else {
             let _ = tx.send(None);
             return;
@@ -533,5 +583,34 @@ mod tests {
         assert!(!movie.update(200));
         assert!(movie.started());
         let _ = game_fs::remove_file(&empty);
+    }
+
+    #[test]
+    fn rejects_non_mpeg_containers_immediately() {
+        // ASF/WMV header
+        let wmv = [
+            0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62,
+            0xce, 0x6c,
+        ];
+        assert!(!is_mpeg_stream(&wmv));
+        // RIFF/AVI header
+        assert!(!is_mpeg_stream(b"RIFF\x00\x00\x00\x00AVI "));
+        // MPEG-1/2 pack start code & sequence header
+        assert!(is_mpeg_stream(&[0x00, 0x00, 0x01, 0xba, 0x44, 0x00]));
+        assert!(is_mpeg_stream(&[0x00, 0x00, 0x01, 0xb3, 0x28, 0x01]));
+
+        let path = std::env::temp_dir().join(format!("reallive-wmv-{}.wmv", std::process::id()));
+        game_fs::write(&path, wmv).unwrap();
+        let mut movie = Movie::with_backend(
+            path.clone(),
+            None,
+            false,
+            300,
+            Backend::Stepped(Box::new(SteppedDecoder::open(&path))),
+        );
+        assert!(!movie.update(300));
+        assert!(movie.started());
+        assert!(movie.current.is_none());
+        let _ = game_fs::remove_file(&path);
     }
 }

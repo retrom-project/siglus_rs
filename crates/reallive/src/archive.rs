@@ -70,12 +70,21 @@ impl Archive {
             }
         }
         if let Some(directory) = path.parent() {
+            let loose_ext = if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"))
+            {
+                ".CHS"
+            } else {
+                ".TXT"
+            };
             if let Ok(listing) = game_fs::read_dir(directory) {
                 for entry in listing.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
                     if name.len() == 12
                         && name.starts_with("SEEN")
-                        && name.ends_with(".TXT")
+                        && name.ends_with(loose_ext)
                         && name[4..8].bytes().all(|b| b.is_ascii_digit())
                     {
                         let number: i32 = name[4..8].parse().expect("digits");

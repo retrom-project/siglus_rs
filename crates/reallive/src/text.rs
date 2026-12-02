@@ -87,7 +87,9 @@ impl WindowConfig {
         };
         let pos_values = ints("POS");
         let pos = WindowPos {
-            origin: pos_values.first().copied().unwrap_or(0),
+            // RealLive anchors text windows at bottom-left (`2: 0, 0`) unless
+            // `#WINDOW.nnn.POS` overrides the origin.
+            origin: pos_values.first().copied().unwrap_or(2),
             x: pos_values.get(1).copied().unwrap_or(0),
             y: pos_values.get(2).copied().unwrap_or(0),
         };
@@ -391,5 +393,21 @@ impl TextSystem {
         }
         self.active = (r.u32()? as usize).min(WINDOW_COUNT - 1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_config_defaults_to_bottom_left_origin() {
+        let exe = Gameexe::parse("#WINDOW.002.WAKU_SETNO = 0\n");
+        let cfg = WindowConfig::from_gameexe(&exe, 2);
+        assert_eq!(cfg.pos, WindowPos { origin: 2, x: 0, y: 0 });
+
+        let explicit = Gameexe::parse("#WINDOW.002.POS = 0: 12, 34\n");
+        let cfg2 = WindowConfig::from_gameexe(&explicit, 2);
+        assert_eq!(cfg2.pos, WindowPos { origin: 0, x: 12, y: 34 });
     }
 }

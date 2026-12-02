@@ -474,7 +474,7 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
     }
     let v = ints_lenient(machine, command, t.args)?;
     let get = |i: usize| v.get(i).copied().unwrap_or(0);
-    if (2200..=2216).contains(&command.op.opcode) {
+    if (2200..=2230).contains(&command.op.opcode) {
         object_event(machine, &t, command.op.opcode, &v)?;
         return Ok(Next::Advance);
     }
@@ -676,9 +676,14 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
 fn add_or_stop(machine: &mut Machine, command: &Command, t: &Targets) -> Result<Next> {
     let opcode = command.op.opcode;
     let values = ints(machine, command, t.args)?;
-    if (1200..=1216).contains(&opcode) {
+    if (1200..=1230).contains(&opcode) {
         let id = 2000 + i32::from(opcode - 1000);
-        each(machine, &t.refs, |o| o.mutators.retain(|m| m.id != id))?;
+        let repno = values.first().copied();
+        each(machine, &t.refs, |o| {
+            o.mutators.retain(|m| {
+                m.id != id || (opcode >= 1217 && repno.is_some_and(|r| m.repno >= 0 && m.repno != r))
+            })
+        })?;
         return Ok(Next::Advance);
     }
     let base = opcode % 1000;
@@ -773,6 +778,36 @@ fn object_event(machine: &mut Machine, t: &Targets, opcode: u16, v: &[i32]) -> R
             false,
         ),
         2215 => (vec![(Property::Rotation, get(2))], get(3), false),
+        // Looping/repeating property events (`OBJFRONTEVE_*_LOOP`, 2217..=2230).
+        2217..=2230 => {
+            let repno = get(0).clamp(0, 7) as usize;
+            let amp = get(1);
+            let duration = get(3).max(get(5)).max(1);
+            let delay = get(4).max(0);
+            let now = machine.sys.now();
+            let prop = match opcode {
+                2221 => Property::AdjustX(repno),
+                2222 => Property::AdjustY(repno),
+                _ => Property::AdjustAlpha(repno),
+            };
+            each(machine, &t.refs, |object| {
+                let id = i32::from(opcode);
+                object.mutators.retain(|m| !(m.id == id && m.repno == repno as i32));
+                if amp != 0 {
+                    let current = prop.get(&object.params);
+                    object.mutators.push(Mutator {
+                        id,
+                        repno: repno as i32,
+                        targets: vec![(prop, current, current + amp)],
+                        start: now,
+                        duration,
+                        delay,
+                        curve: CURVE_WAVE_AROUND,
+                    });
+                }
+            })?;
+            return Ok(());
+        }
         _ => (
             vec![(Property::Width, get(2)), (Property::Height, get(3))],
             get(4),

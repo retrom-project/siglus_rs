@@ -584,8 +584,8 @@ impl Machine {
         let scene = self.scene_number();
         let read = self.memory.has_been_read(scene, kidoku);
         self.sys.text.set_kidoku_read(read);
-        // Skip mode stops at text not read before.
-        if !read {
+        // Skip mode stops at text not read before unless unread skip is enabled.
+        if !read && !self.sys.settings.skip_unread {
             self.sys.syscom.skip_mode = false;
         }
         self.memory.record_kidoku(scene, kidoku);

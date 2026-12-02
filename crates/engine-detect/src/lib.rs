@@ -188,6 +188,7 @@ fn scenario_locations(root: &Path, gameexe: &Path) -> Vec<(PathBuf, String)> {
             find_case_insensitive(root, directory).filter(|p| game_fs::is_dir(p))
         };
         if let Some(directory) = directory {
+            locations.push((directory.clone(), "SEEN.CHS".to_owned()));
             locations.push((directory, "SEEN.TXT".to_owned()));
         }
     }
@@ -539,6 +540,16 @@ mod tests {
         let dir = TempDir::new("unknown-ini");
         dir.write("Gameexe.ini", b"");
         assert_eq!(detect(&dir.0).unwrap(), EngineKind::Unknown);
+    }
+
+    #[test]
+    fn detects_reallive_seen_chs_archive() {
+        let dir = TempDir::new("reallive-chs");
+        dir.write("Gameexe.ini", b"#REGNAME = \"x\"\r\n");
+        dir.write("Seen.chs", &reallive_seen());
+        let layout = detect_game_root(&dir.0).unwrap();
+        assert_eq!(layout.kind, EngineKind::RealLive);
+        assert!(layout.seen_archive.unwrap().ends_with("Seen.chs"));
     }
 
     #[test]

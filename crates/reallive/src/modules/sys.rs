@@ -24,7 +24,7 @@ pub fn dispatch_event_loop(machine: &mut Machine, command: &Command) -> Result<N
         // rtlButton / rtlCancel / rtlSystem
         300..=302 => {
             machine.return_from_farcall()?;
-            machine.sys.in_menu = false;
+            machine.sys.pop_menu_ui();
             return Ok(Next::Jumped);
         }
         // yield: return from an interrupt handler.
@@ -36,15 +36,25 @@ pub fn dispatch_event_loop(machine: &mut Machine, command: &Command) -> Result<N
             }
             machine.yield_frame = true;
         }
-        // MsgBox(title, message[, ALERT_OKCANCEL])
+        // MESSAGEBOX_OKCANCEL(message) / MESSAGEBOX_OKCANCEL(title, message)
         401 => {
-            let title = machine.str_param(command, 0)?;
-            let message = match command.params.get(1) {
-                Some(param) if param.value.is_string() => machine.str_param(command, 1)?,
-                Some(_) => machine.int_param(command, 1)?.to_string(),
-                None => String::new(),
+            let (title, message) = if command.params.len() >= 2 {
+                let title = machine.str_param(command, 0)?;
+                let message = match command.params.get(1) {
+                    Some(param) if param.value.is_string() => machine.str_param(command, 1)?,
+                    Some(_) => machine.int_param(command, 1)?.to_string(),
+                    None => String::new(),
+                };
+                (title, message)
+            } else {
+                let message = match command.params.first() {
+                    Some(param) if param.value.is_string() => machine.str_param(command, 0)?,
+                    Some(_) => machine.int_param(command, 0)?.to_string(),
+                    None => String::new(),
+                };
+                (String::new(), message)
             };
-            let op = crate::ui::MessageBox::new(title, message, command.op.overload == 1);
+            let op = crate::ui::MessageBox::new(title, message, true);
             machine.push_long_op(Box::new(op));
         }
         // ShowBackground: hide the text windows until a click.
@@ -1088,8 +1098,8 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         2502 => machine.sys.system_menu_animation = false,
         // Text input boxes
         1700..=1711 => crate::modules::menu::text_input(machine, command)?,
-        // Miscellaneous flags: getters 2000..2009, setters 2050..2059
-        2000..=2009 | 2050..=2059 => {
+        // Miscellaneous flags: getters 2000..2010, setters 2050..2060
+        2000..=2010 | 2050..=2060 => {
             let setter = op.opcode >= 2050;
             let which = op.opcode % 50;
             let value = if setter {
@@ -1104,6 +1114,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 2 => Some(&mut settings.low_priority),
                 3 => Some(&mut settings.confirm_save_load),
                 4 => Some(&mut settings.reduce_distortion),
+                10 => Some(&mut settings.skip_unread),
                 _ => None,
             };
             match (slot, setter) {

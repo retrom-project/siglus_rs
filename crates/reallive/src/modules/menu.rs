@@ -66,7 +66,7 @@ pub fn invoke_cancel_call(machine: &mut Machine) -> Result<bool> {
     machine
         .stack
         .push(Frame::new(scenario, ip, FrameKind::Farcall));
-    machine.sys.in_menu = true;
+    machine.sys.push_menu_ui();
     Ok(true)
 }
 

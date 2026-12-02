@@ -95,8 +95,56 @@ pub struct ButtonParams {
     pub se: i32,
     pub group: i32,
     pub number: i32,
-    /// 0 normal, 1 hover, 2 pressed (pattern offsets).
+    /// Script-assigned logical state (`OBJSET_BTNSTATE`): 0 normal, 1 STATE1, 2 STATE2.
     pub state: i32,
+    /// Transient pointer interaction state (not serialized): 0 normal, 1 hit, 2 push, 3 rpush.
+    pub visual: i32,
+}
+
+/// One `#BTNOBJ.ACTION.nnn.<MODE> = pat, ?, dx, dy, alpha, ...` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonActionFrame {
+    pub pattern: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub alpha: i32,
+}
+
+impl Default for ButtonActionFrame {
+    fn default() -> Self {
+        Self {
+            pattern: 0,
+            dx: 0,
+            dy: 0,
+            alpha: 255,
+        }
+    }
+}
+
+/// Parsed `#BTNOBJ.ACTION.nnn.*` table for one action profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ButtonActionSet {
+    pub normal: Option<ButtonActionFrame>,
+    pub hit: Option<ButtonActionFrame>,
+    pub push: Option<ButtonActionFrame>,
+    pub rpush: Option<ButtonActionFrame>,
+    pub state1: Option<ButtonActionFrame>,
+    pub state2: Option<ButtonActionFrame>,
+}
+
+impl ButtonActionSet {
+    pub fn resolve(&self, state: i32, visual: i32) -> Option<ButtonActionFrame> {
+        match state {
+            1 => self.state1.or(self.normal),
+            2 => self.state2.or(self.normal),
+            _ => match visual {
+                1 => self.hit.or(self.normal),
+                2 => self.push.or(self.hit).or(self.normal),
+                3 => self.rpush.or(self.push).or(self.hit).or(self.normal),
+                _ => self.normal,
+            },
+        }
+    }
 }
 
 /// Everything scripts can set on an object.
@@ -621,6 +669,7 @@ impl Default for Object {
 pub struct RenderContext<'a> {
     pub fonts: &'a mut FontSet,
     pub colours: &'a [[u8; 3]],
+    pub btn_actions: &'a std::collections::HashMap<i32, ButtonActionSet>,
     pub now: u64,
     pub screen: Rect,
 }
@@ -993,19 +1042,40 @@ impl Object {
                 );
             }
             ObjectData::File { image, .. } | ObjectData::Gan { image, .. } => {
-                let (pattern, offset, frame_alpha) = self.current_frame(ctx.now);
-                if pattern < 0 {
+                let (base_pattern, offset, frame_alpha) = self.current_frame(ctx.now);
+                if base_pattern < 0 {
                     return;
                 }
-                let pattern = pattern + p.button.state.max(0) * i32::from(p.button.is_button != 0);
-                alpha = alpha * frame_alpha.clamp(0, 255) / 255;
-                let region = image.region(pattern);
+                let (pattern_delta, btn_dx, btn_dy, btn_alpha) = if p.button.is_button != 0 {
+                    if let Some(frame) = ctx
+                        .btn_actions
+                        .get(&p.button.action)
+                        .and_then(|set| set.resolve(p.button.state, p.button.visual))
+                    {
+                        (frame.pattern, frame.dx, frame.dy, frame.alpha.clamp(0, 255))
+                    } else if p.button.state != 0 {
+                        (0, 0, 0, 128)
+                    } else {
+                        (p.button.visual.max(0), 0, 0, 255)
+                    }
+                } else {
+                    (0, 0, 0, 255)
+                };
+                let desired = base_pattern + pattern_delta;
+                let mut region = image.region(desired);
+                if region.width() <= 0 || region.height() <= 0 {
+                    region = image.region(base_pattern);
+                }
+                alpha = alpha * frame_alpha.clamp(0, 255) / 255 * btn_alpha / 255;
                 let (ax, ay) = p.adjust_sum();
                 self.blit_region(
                     dst,
                     image,
                     region,
-                    (p.x + ax + px + offset.0, p.y + ay + py + offset.1),
+                    (
+                        p.x + ax + px + offset.0 + btn_dx,
+                        p.y + ay + py + offset.1 + btn_dy,
+                    ),
                     (region.origin_x, region.origin_y),
                     alpha,
                     clip,
@@ -1388,9 +1458,11 @@ mod tests {
         object.params.origin = (2, 2);
         let mut dst = Surface::new(20, 20);
         let mut fonts = FontSet::empty();
+        let empty_actions = std::collections::HashMap::new();
         let mut ctx = RenderContext {
             fonts: &mut fonts,
             colours: &[],
+            btn_actions: &empty_actions,
             now: 0,
             screen: Rect::new(0, 0, 20, 20),
         };

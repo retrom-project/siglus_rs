@@ -503,8 +503,9 @@ impl LongOp for SyscomMenu {
     }
 }
 
-/// `MsgBox`: a message with OK (and Cancel) buttons; `store` receives 1
-/// for OK and 0 for Cancel.
+/// `MsgBox`: a message with OK (and Cancel) buttons; `store` receives 0
+/// for OK and 1 for Cancel (matching VisualArt's RealLive/Siglus `MESSAGEBOX_*`
+/// conventions).
 #[derive(Debug)]
 pub struct MessageBox {
     overlay: Overlay,
@@ -514,9 +515,9 @@ pub struct MessageBox {
 impl MessageBox {
     pub fn new(title: String, message: String, cancel: bool) -> Self {
         if cancel {
-            Self::with_buttons(title, message, &[("OK", 1), ("キャンセル", 0)])
+            Self::with_buttons(title, message, &[("OK", 0), ("キャンセル", 1)])
         } else {
-            Self::with_buttons(title, message, &[("OK", 1)])
+            Self::with_buttons(title, message, &[("OK", 0)])
         }
     }
 
@@ -826,5 +827,15 @@ mod tests {
         assert_eq!(ui.inputs[&2].text, "ac");
         assert!(ui.editbox_events[0], "enter event recorded");
         assert!(ui.editbox_events[3], "changed event recorded");
+    }
+
+    #[test]
+    fn message_box_uses_reallive_zero_ok_nonzero_cancel_codes() {
+        let ok_cancel = MessageBox::new("Quit?".into(), "Exit game?".into(), true);
+        assert_eq!(ok_cancel.results, vec![0, 1]);
+        assert_eq!(ok_cancel.overlay.rows.len(), 2);
+
+        let ok_only = MessageBox::new("Info".into(), "Saved".into(), false);
+        assert_eq!(ok_only.results, vec![0]);
     }
 }

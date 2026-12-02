@@ -101,20 +101,41 @@ fn find_gameexe_ini(root: &Path) -> Option<PathBuf> {
     })
 }
 
-/// `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the game root is
-/// the usual fallback.
-fn find_archive(root: &Path, gameexe: &Gameexe) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+/// `SEEN.CHS` / `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the
+/// game root is the usual fallback. When `explicit_nls` is not explicitly
+/// Shift-JIS, `SEEN.CHS` (used by Simplified Chinese patches) is preferred
+/// over `SEEN.TXT`.
+fn find_archive(root: &Path, gameexe: &Gameexe, explicit_nls: Option<Nls>) -> Option<PathBuf> {
+    let prefer_chs = explicit_nls != Some(Nls::Sjis);
+    let mut dirs = Vec::new();
+    let mut configured_file = None;
     if let Some(entry) = gameexe.get("FOLDNAME.TXT") {
         let strs = entry.strs();
         let folder = strs.first().copied().unwrap_or("");
-        let file = strs.get(1).copied().unwrap_or("SEEN.TXT");
-        if let Some(dir) = find_case_insensitive(root, folder) {
-            candidates.push((dir, file.to_owned()));
+        if let Some(file) = strs.get(1).copied().filter(|s| !s.is_empty()) {
+            configured_file = Some(file.to_owned());
         }
-        candidates.push((root.to_path_buf(), file.to_owned()));
+        if !folder.is_empty()
+            && let Some(dir) = find_case_insensitive(root, folder)
+        {
+            dirs.push(dir);
+        }
     }
-    candidates.push((root.to_path_buf(), "SEEN.TXT".to_owned()));
+    dirs.push(root.to_path_buf());
+
+    let mut candidates = Vec::new();
+    for dir in &dirs {
+        if prefer_chs {
+            candidates.push((dir.clone(), "SEEN.CHS".to_owned()));
+        }
+        if let Some(file) = &configured_file {
+            candidates.push((dir.clone(), file.clone()));
+        }
+        candidates.push((dir.clone(), "SEEN.TXT".to_owned()));
+        if !prefer_chs {
+            candidates.push((dir.clone(), "SEEN.CHS".to_owned()));
+        }
+    }
     candidates
         .into_iter()
         .find_map(|(dir, file)| find_case_insensitive(&dir, &file))
@@ -144,13 +165,19 @@ impl Engine {
             .with_context(|| format!("reallive: no Gameexe.ini in {}", root.display()))?;
         let configured = options.nls.unwrap_or_default();
         let gameexe = Gameexe::open(&ini, configured)?;
-        let seen = find_archive(&root, &gameexe)
+        let seen = find_archive(&root, &gameexe, options.nls)
             .with_context(|| format!("reallive: no SEEN.TXT under {}", root.display()))?;
+        let is_chs_archive = seen
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"));
         let regname = gameexe.str("REGNAME").unwrap_or("").to_owned();
         let mut archive = Archive::open(&seen, &regname, configured)?;
         let nls = match options.nls {
             Some(nls) => nls,
-            None => archive.probable_encoding().unwrap_or(configured),
+            None => archive
+                .probable_encoding()
+                .unwrap_or(if is_chs_archive { Nls::Gbk } else { configured }),
         };
         let gameexe = if nls != configured {
             archive = Archive::open(&seen, &regname, nls)?;
@@ -273,13 +300,15 @@ impl Engine {
     }
 
     /// Writes the current RGBA8 frame into `rgba`, reusing its allocation and
-    /// skipping redundant full-frame clones when manual draw mode is idle.
+    /// skipping redundant full-frame allocations/clones across frames.
     pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
         if !manual || refresh || gfx.transition_frame.is_some() || self.shown.is_none() {
-            self.shown = Some(crate::screen::compose(&mut self.machine.sys));
+            let mut buf = self.shown.take().unwrap_or_else(|| Surface::new(0, 0));
+            crate::screen::compose_into(&mut self.machine.sys, &mut buf);
+            self.shown = Some(buf);
         }
         if let Some(frame) = &self.shown {
             if rgba.len() != frame.rgba.len() {

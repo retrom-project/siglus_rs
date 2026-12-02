@@ -18,6 +18,15 @@ use crate::settings::{Settings, Syscom};
 use crate::text::TextSystem;
 use crate::ui::Ui;
 
+/// Window/CCOM display state preserved across `#WBCALL` / `#CANCELCALL` / `#SYSTEMCALL`.
+#[derive(Debug, Clone)]
+pub struct SavedMenuUi {
+    pub active_window: usize,
+    pub display_off: Vec<bool>,
+    pub ccom_hide_buttons: bool,
+    pub ccom_hidden_objects: std::collections::BTreeSet<i32>,
+}
+
 /// Options chosen by the host.
 #[derive(Debug, Clone)]
 pub struct SystemOptions {
@@ -72,6 +81,8 @@ pub struct System {
     pub options: SystemOptions,
     /// Bytecode is running on behalf of a menu (`#CANCELCALL`, `#WBCALL`).
     pub in_menu: bool,
+    /// Saved window/CCOM display state restored on `rtlButton`/`rtlCancel`/`rtlSystem`.
+    pub saved_menu_ui: Vec<SavedMenuUi>,
     /// `SetCursorPos`: the host should move the pointer.
     pub warp_cursor: Option<(i32, i32)>,
     /// `PauseCursor(index)`.
@@ -200,6 +211,7 @@ impl System {
             quit_requested: false,
             options,
             in_menu: false,
+            saved_menu_ui: Vec::new(),
             warp_cursor: None,
             key_cursor: 0,
             misc_flags: Vec::new(),
@@ -230,8 +242,33 @@ impl System {
         self.fade_out_requested = true;
     }
 
+    /// Saves window/CCOM display state before entering a `#WBCALL` / `#CANCELCALL` routine.
+    pub fn push_menu_ui(&mut self) {
+        self.saved_menu_ui.push(SavedMenuUi {
+            active_window: self.text.active,
+            display_off: self.text.display_off.clone(),
+            ccom_hide_buttons: self.gfx.ccom_hide_buttons,
+            ccom_hidden_objects: self.gfx.ccom_hidden_objects.clone(),
+        });
+        self.in_menu = true;
+    }
+
+    /// Restores window/CCOM display state when returning via `rtlButton`/`rtlCancel`/`rtlSystem`.
+    pub fn pop_menu_ui(&mut self) {
+        if let Some(saved) = self.saved_menu_ui.pop() {
+            self.text.active = saved.active_window;
+            self.text.display_off = saved.display_off;
+            self.gfx.ccom_hide_buttons = saved.ccom_hide_buttons;
+            self.gfx.ccom_hidden_objects = saved.ccom_hidden_objects;
+        }
+        self.in_menu = !self.saved_menu_ui.is_empty();
+    }
+
     /// Clears what is on screen and playing (load, return to menu).
     pub fn reset_presentation(&mut self) {
+        self.in_menu = false;
+        self.saved_menu_ui.clear();
+        self.polled_buttons = None;
         self.ui.overlay = None;
         self.ui.requests.clear();
         self.text.reset();
@@ -284,7 +321,9 @@ impl System {
     pub fn should_fast_forward(&self) -> bool {
         self.fast_forward
             || (self.ctrl_key_skip && self.input.ctrl)
-            || (self.syscom.skip_mode && self.syscom.skip_mode_allowed && self.text.kidoku_read())
+            || (self.syscom.skip_mode
+                && self.syscom.skip_mode_allowed
+                && (self.text.kidoku_read() || self.settings.skip_unread))
     }
 
     pub fn take_savepoint(&mut self) {
@@ -339,5 +378,65 @@ impl System {
     pub fn stop_movie(&mut self) {
         self.movie = None;
         self.sound.movie_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_ui_push_and_pop_restores_window_display_state() {
+        let mut sys = System::new(
+            Rc::new(Gameexe::parse("")),
+            PathBuf::new(),
+            SystemOptions {
+                virtual_clock: true,
+                audio: false,
+                persist: false,
+                save_dir: None,
+                nls: Nls::Sjis,
+                fonts: false,
+            },
+        );
+        sys.text.active = 2;
+        sys.text.display_off[2] = false;
+        sys.gfx.ccom_hide_buttons = false;
+
+        sys.push_menu_ui();
+        assert!(sys.in_menu);
+        sys.text.active = 1;
+        sys.text.display_off.fill(true);
+        sys.gfx.ccom_hide_buttons = true;
+        sys.gfx.ccom_hidden_objects.insert(10);
+
+        sys.pop_menu_ui();
+        assert!(!sys.in_menu);
+        assert_eq!(sys.text.active, 2);
+        assert!(!sys.text.display_off[2]);
+        assert!(!sys.gfx.ccom_hide_buttons);
+        assert!(sys.gfx.ccom_hidden_objects.is_empty());
+    }
+
+    #[test]
+    fn skip_unread_allows_fast_forward_on_unread_kidoku() {
+        let mut sys = System::new(
+            Rc::new(Gameexe::parse("")),
+            PathBuf::new(),
+            SystemOptions {
+                virtual_clock: true,
+                audio: false,
+                persist: false,
+                save_dir: None,
+                nls: Nls::Sjis,
+                fonts: false,
+            },
+        );
+        sys.text.set_kidoku_read(false);
+        sys.syscom.skip_mode = true;
+        assert!(!sys.should_fast_forward());
+
+        sys.settings.skip_unread = true;
+        assert!(sys.should_fast_forward());
     }
 }
