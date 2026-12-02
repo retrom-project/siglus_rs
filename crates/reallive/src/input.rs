@@ -295,8 +295,8 @@ impl Input {
         for side in 0..2 {
             if !(self.button_press_seen[side] && self.button_pending_release[side]) {
                 self.button_pending_release[side] = false;
+                self.button_press_seen[side] = false;
             }
-            self.button_press_seen[side] = false;
         }
     }
 
@@ -306,9 +306,11 @@ impl Input {
         self.events.clear();
         for side in 0..2 {
             if self.button_pending_release[side] {
-                self.button_state[side] = 2;
-                self.button_pending_release[side] = false;
-                self.button_press_seen[side] = false;
+                if self.button_press_seen[side] {
+                    self.button_state[side] = 2;
+                    self.button_pending_release[side] = false;
+                    self.button_press_seen[side] = false;
+                }
             } else if self.button_state[side] == 1 {
                 self.button_press_seen[side] = true;
             }
@@ -373,6 +375,22 @@ mod tests {
         assert!(input.read_key_held(100));
         input.end_frame();
         assert!(!input.read_key_held(100));
+    }
+
+    #[test]
+    fn same_frame_click_waits_for_get_cursor_pos_across_timed_wait_frames() {
+        let mut input = Input::default();
+        input.push(InputEvent::Press(Button::Left));
+        input.push(InputEvent::Release(Button::Left));
+        // Script is sleeping in a timed wait for 3 frames without polling GetCursorPos.
+        input.end_frame();
+        input.end_frame();
+        input.end_frame();
+        // When the script wakes up and polls GetCursorPos, it still sees 1 first,
+        // then 2 on the following frame.
+        assert_eq!(input.read_button_state(), [1, 0]);
+        input.end_frame();
+        assert_eq!(input.read_button_state(), [2, 0]);
     }
 
     #[test]
