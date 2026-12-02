@@ -63,6 +63,11 @@ pub struct Input {
     button_pending_release: [bool; 2],
     /// RealLive key-table codes (see [`key_code`]) held now.
     pub keys_held: std::collections::BTreeSet<i32>,
+    /// Key-table codes whose current press has survived a frame tick or been
+    /// observed via `GET_KEYTABLE_REAL`, so same-frame taps stay held for one
+    /// frame instead of disappearing before scripts poll them.
+    keys_press_seen: std::collections::BTreeSet<i32>,
+    keys_pending_release: std::collections::BTreeSet<i32>,
     /// Key-table codes pressed since `CLEAR_KEYTABLE` cleared them.
     pub keys_pressed: std::collections::BTreeSet<i32>,
     /// Wheel movement since `MOUSEWHEELCLEAR`: up negative, down positive.
@@ -176,13 +181,21 @@ impl Input {
                 InputEvent::KeyDown(_) | InputEvent::Press(_) => {
                     self.keys_held.insert(code);
                     self.keys_pressed.insert(code);
+                    self.keys_press_seen.remove(&code);
+                    self.keys_pending_release.remove(&code);
                     // Wheel "presses" have no release.
                     if matches!(code, 65 | 66) {
                         self.keys_held.remove(&code);
                     }
                 }
                 _ => {
-                    self.keys_held.remove(&code);
+                    if self.keys_held.contains(&code) && !self.keys_press_seen.contains(&code) {
+                        self.keys_pending_release.insert(code);
+                    } else {
+                        self.keys_held.remove(&code);
+                        self.keys_press_seen.remove(&code);
+                        self.keys_pending_release.remove(&code);
+                    }
                 }
             }
         }
@@ -254,7 +267,22 @@ impl Input {
         self.button_state
     }
 
+    /// Reads whether `code` is currently held (`GET_KEYTABLE_REAL`), marking an
+    /// active press as observed so a subsequent release clears it immediately.
+    pub fn read_key_held(&mut self, code: i32) -> bool {
+        if self.keys_held.contains(&code) {
+            self.keys_press_seen.insert(code);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drops all pending clicks (`FlushClick`).
+    ///
+    /// If a same-frame press was already observed via `GetCursorPos` and the
+    /// script flushes before polling for release `2`, keep its deferred release
+    /// queued for the next frame so fast clicks behave like normal holds.
     pub fn flush_clicks(&mut self) {
         self.events.retain(|event| {
             !matches!(
@@ -264,12 +292,16 @@ impl Input {
         });
         self.last_click = None;
         self.button_state = [0, 0];
-        self.button_press_seen = [false, false];
-        self.button_pending_release = [false, false];
+        for side in 0..2 {
+            if !(self.button_press_seen[side] && self.button_pending_release[side]) {
+                self.button_pending_release[side] = false;
+            }
+            self.button_press_seen[side] = false;
+        }
     }
 
     /// End of frame: unconsumed events expire and any deferred same-frame
-    /// button release advances from `1` (pressed) to `2` (released).
+    /// button/key release takes effect for the next frame.
     pub fn end_frame(&mut self) {
         self.events.clear();
         for side in 0..2 {
@@ -280,6 +312,14 @@ impl Input {
             } else if self.button_state[side] == 1 {
                 self.button_press_seen[side] = true;
             }
+        }
+        let pending_keys = std::mem::take(&mut self.keys_pending_release);
+        for code in pending_keys {
+            self.keys_held.remove(&code);
+            self.keys_press_seen.remove(&code);
+        }
+        for &code in &self.keys_held {
+            self.keys_press_seen.insert(code);
         }
     }
 }
@@ -300,6 +340,39 @@ mod tests {
         assert_eq!(input.read_button_state(), [2, 0]);
         input.flush_clicks();
         assert_eq!(input.read_button_state(), [0, 0]);
+    }
+
+    #[test]
+    fn flush_click_after_observed_press_preserves_deferred_release() {
+        let mut input = Input::default();
+        input.push(InputEvent::Press(Button::Left));
+        input.push(InputEvent::Release(Button::Left));
+        assert_eq!(input.read_button_state(), [1, 0]);
+        // Script flushes after recording press, then polls next frame for release.
+        input.flush_clicks();
+        assert_eq!(input.read_button_state(), [0, 0]);
+        input.end_frame();
+        assert_eq!(input.read_button_state(), [2, 0]);
+    }
+
+    #[test]
+    fn flush_click_before_observed_press_discards_stale_click() {
+        let mut input = Input::default();
+        input.push(InputEvent::Press(Button::Left));
+        input.push(InputEvent::Release(Button::Left));
+        input.flush_clicks();
+        input.end_frame();
+        assert_eq!(input.read_button_state(), [0, 0]);
+    }
+
+    #[test]
+    fn same_frame_key_tap_remains_held_for_one_frame() {
+        let mut input = Input::default();
+        input.push(InputEvent::Press(Button::Left));
+        input.push(InputEvent::Release(Button::Left));
+        assert!(input.read_key_held(100));
+        input.end_frame();
+        assert!(!input.read_key_held(100));
     }
 
     #[test]

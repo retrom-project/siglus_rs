@@ -516,16 +516,16 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         151 | 152 => {
             let target = machine.int_target_param(command, 0)?;
             let codes = machine.int_params_from(command, 1)?;
-            let input = &machine.sys.input;
+            let input = &mut machine.sys.input;
             let values: Vec<i32> = codes
                 .iter()
-                .map(|code| {
-                    let set = if op.opcode == 151 {
-                        &input.keys_pressed
+                .map(|&code| {
+                    let down = if op.opcode == 151 {
+                        input.keys_pressed.contains(&code)
                     } else {
-                        &input.keys_held
+                        input.read_key_held(code)
                     };
-                    i32::from(set.contains(code))
+                    i32::from(down)
                 })
                 .collect();
             write_consecutive(machine, target, &values)?;
