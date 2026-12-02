@@ -112,7 +112,7 @@ pub struct Selection {
     pub layout: Layout,
     pub items: Vec<Item>,
     pub highlighted: Option<usize>,
-    pub pressed: bool,
+    pub pressed: Option<usize>,
 }
 
 impl Selection {
@@ -174,14 +174,16 @@ impl Selection {
                     }
                 }
                 InputEvent::Press(Button::Left) => {
-                    self.pressed = true;
+                    self.pressed = hovered;
                     if let Some(i) = hovered {
                         self.highlighted = Some(i);
                     }
                 }
                 InputEvent::Release(Button::Left) => {
-                    self.pressed = false;
-                    if let Some(i) = hovered {
+                    let pressed = self.pressed.take();
+                    if let Some(i) = hovered
+                        && pressed == Some(i)
+                    {
                         result = Step::Chosen(i);
                     }
                 }
@@ -365,7 +367,7 @@ impl SelectOp {
             } else {
                 None
             },
-            pressed: false,
+            pressed: None,
         };
         sys.selection = Some(selection.clone());
         Self {
@@ -561,7 +563,7 @@ pub fn draw_buttons(sys: &mut System, frame: &mut Surface) {
         let highlighted = selection.highlighted == Some(i);
         let state = if !item.choice.enabled {
             3
-        } else if highlighted && selection.pressed {
+        } else if highlighted && selection.pressed == Some(i) {
             2
         } else if highlighted {
             1
@@ -613,7 +615,7 @@ pub struct ObjectButtonSelect {
     group: i32,
     cancelable: bool,
     hovered: Option<(ButtonTarget, i32, i32)>,
-    pressed: bool,
+    pressed: Option<i32>,
 }
 
 impl ObjectButtonSelect {
@@ -622,7 +624,7 @@ impl ObjectButtonSelect {
             group,
             cancelable,
             hovered: None,
-            pressed: false,
+            pressed: None,
         }
     }
 
@@ -766,6 +768,12 @@ impl PolledButtons {
         self.decided = None;
     }
 
+    /// Drops transient pressed state (e.g. while a modal overlay owns input)
+    /// without discarding active polling or hover visuals.
+    pub fn clear_pushed(&mut self) {
+        self.pushed = None;
+    }
+
     /// Per frame: hover highlighting and clicks.
     pub fn update(&mut self, sys: &mut System) {
         let buttons = group_buttons(sys, self.group);
@@ -826,11 +834,13 @@ impl PolledButtons {
                 set_button_visual(sys, target, if right { 3 } else { 2 });
                 play_button_se(sys, se, "PUSH", -1);
                 self.pushed = Some((number, right));
-            } else if self.decided.is_none() {
+            } else if self.pushed == Some((number, right)) {
                 set_button_visual(sys, target, 1);
-                play_button_se(sys, se, "DECIDE", 1);
                 self.pushed = None;
-                self.decided = Some((number, right));
+                if self.decided.is_none() {
+                    play_button_se(sys, se, "DECIDE", 1);
+                    self.decided = Some((number, right));
+                }
             }
         }
         sys.input.events = rest;
@@ -888,21 +898,31 @@ impl LongOp for ObjectButtonSelect {
             }
             self.hovered = hit;
         }
+        if self
+            .pressed
+            .is_some_and(|n| hit.map(|(_, number, _)| number) != Some(n))
+        {
+            self.pressed = None;
+        }
         let events = std::mem::take(&mut sys.input.events);
         let mut rest = Vec::new();
         let mut result = None;
         for event in events {
             match event {
                 InputEvent::Press(Button::Left) => {
-                    self.pressed = true;
-                    if let Some((target, _, se)) = hit {
+                    if let Some((target, number, se)) = hit {
+                        self.pressed = Some(number);
                         Self::set_visual(sys, target, 2);
                         play_button_se(sys, se, "PUSH", -1);
+                    } else {
+                        self.pressed = None;
                     }
                 }
                 InputEvent::Release(Button::Left) => {
-                    self.pressed = false;
-                    if let Some((target, number, se)) = hit {
+                    let pressed = self.pressed.take();
+                    if let Some((target, number, se)) = hit
+                        && pressed == Some(number)
+                    {
                         Self::set_visual(sys, target, 0);
                         result = Some((number, se));
                     }
@@ -1027,5 +1047,116 @@ mod tests {
         sys.input.push(InputEvent::Press(Button::Right));
         polled.update(&mut sys);
         assert_eq!(polled.take_decided(None), -1);
+    }
+
+    #[test]
+    fn polled_buttons_ignores_unpaired_and_cross_button_release() {
+        let mut sys = test_system();
+        for (slot, (x, num)) in [(10, (100, 1)), (11, (220, 2))] {
+            let mut obj = Object::new(ObjectData::Rect(Rect::new(0, 0, 80, 30)));
+            obj.params.visible = true;
+            obj.params.x = x;
+            obj.params.y = 200;
+            obj.params.button.is_button = 1;
+            obj.params.button.group = 0;
+            obj.params.button.number = num;
+            sys.gfx.fg[slot] = Some(obj);
+        }
+
+        let mut polled = PolledButtons::new(0);
+
+        // Unpaired Release directly over button 1 must NOT decide it (e.g.
+        // mouse-up arriving after a modal overlay closed on mouse-down).
+        sys.input.mouse = (120, 210);
+        sys.input.push(InputEvent::Release(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), -2);
+
+        // Press outside any button, move onto button 1 on the next frame, then release: ignored.
+        sys.input.mouse = (10, 10);
+        sys.input.push(InputEvent::Press(Button::Left));
+        polled.update(&mut sys);
+        sys.input.end_frame();
+        sys.input.mouse = (120, 210);
+        sys.input.push(InputEvent::Release(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), -2);
+
+        // Press on button 1, drag to button 2, release on button 2: ignored.
+        sys.input.mouse = (120, 210);
+        sys.input.push(InputEvent::Press(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.pushed(None), 1);
+        sys.input.mouse = (240, 210);
+        sys.input.push(InputEvent::Release(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), -2);
+
+        // Press on button 1, cleared by modal overlay, then release: ignored.
+        sys.input.mouse = (120, 210);
+        sys.input.push(InputEvent::Press(Button::Left));
+        polled.update(&mut sys);
+        polled.clear_pushed();
+        sys.input.push(InputEvent::Release(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), -2);
+
+        // Same-frame paired Press + Release on button 1 decides button 1.
+        sys.input.mouse = (120, 210);
+        sys.input.push(InputEvent::Press(Button::Left));
+        sys.input.push(InputEvent::Release(Button::Left));
+        polled.update(&mut sys);
+        assert_eq!(polled.take_decided(None), 1);
+    }
+
+    #[test]
+    fn selection_ignores_unpaired_release_and_requires_matching_press() {
+        let mut sys = test_system();
+        let mut selection = Selection {
+            layout: Layout::Buttons(ButtonStyle::default()),
+            items: vec![
+                Item {
+                    choice: Choice {
+                        index: 0,
+                        text: "A".into(),
+                        enabled: true,
+                        blank: false,
+                        colour: None,
+                    },
+                    rect: Rect::new(10, 10, 100, 30),
+                },
+                Item {
+                    choice: Choice {
+                        index: 1,
+                        text: "B".into(),
+                        enabled: true,
+                        blank: false,
+                        colour: None,
+                    },
+                    rect: Rect::new(10, 50, 100, 30),
+                },
+            ],
+            highlighted: None,
+            pressed: None,
+        };
+
+        // Unpaired release over item 0 must not choose it.
+        sys.input.mouse = (20, 20);
+        sys.input.push(InputEvent::Release(Button::Left));
+        assert_eq!(selection.step(&mut sys), Step::Continue);
+
+        // Press on item 0, drag to item 1, release: must not choose item 1.
+        sys.input.mouse = (20, 20);
+        sys.input.push(InputEvent::Press(Button::Left));
+        assert_eq!(selection.step(&mut sys), Step::Continue);
+        sys.input.mouse = (20, 60);
+        sys.input.push(InputEvent::Release(Button::Left));
+        assert_eq!(selection.step(&mut sys), Step::Continue);
+
+        // Paired press + release on item 1 chooses item 1.
+        sys.input.mouse = (20, 60);
+        sys.input.push(InputEvent::Press(Button::Left));
+        sys.input.push(InputEvent::Release(Button::Left));
+        assert_eq!(selection.step(&mut sys), Step::Chosen(1));
     }
 }

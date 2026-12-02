@@ -81,7 +81,11 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             };
             polled.right_click = right_click;
             polled.cancel_mod = cancel_mod;
-            polled.update(&mut machine.sys);
+            if machine.sys.ui.overlay.is_none() && machine.sys.text.backlog_view.is_none() {
+                polled.update(&mut machine.sys);
+            } else {
+                polled.clear_pushed();
+            }
             machine.sys.polled_buttons = Some(polled);
         }
         // select_btnobjnow_hit / select_btnobjnow_decide

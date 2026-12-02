@@ -244,9 +244,13 @@ impl Engine {
             .sys
             .ui
             .handle_inputs(machine.sys.input.mouse, &mut machine.sys.input.events);
-        if let Some(mut polled) = machine.sys.polled_buttons.take() {
-            polled.update(&mut machine.sys);
-            machine.sys.polled_buttons = Some(polled);
+        if machine.sys.ui.overlay.is_none() && machine.sys.text.backlog_view.is_none() {
+            if let Some(mut polled) = machine.sys.polled_buttons.take() {
+                polled.update(&mut machine.sys);
+                machine.sys.polled_buttons = Some(polled);
+            }
+        } else if let Some(polled) = machine.sys.polled_buttons.as_mut() {
+            polled.clear_pushed();
         }
         self.call_interrupt();
         let machine = &mut self.machine;
@@ -286,10 +290,12 @@ impl Engine {
     }
 
     pub fn render(&mut self) -> Surface {
+        let has_overlay = self.machine.sys.ui.overlay.is_some()
+            || self.machine.sys.text.backlog_view.is_some();
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
-        if manual && !refresh && gfx.transition_frame.is_none() {
+        if manual && !refresh && !has_overlay && gfx.transition_frame.is_none() {
             if let Some(frame) = &self.shown {
                 return frame.clone();
             }
@@ -302,10 +308,13 @@ impl Engine {
     /// Writes the current RGBA8 frame into `rgba`, reusing its allocation and
     /// skipping redundant full-frame allocations/clones across frames.
     pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
+        let has_overlay = self.machine.sys.ui.overlay.is_some()
+            || self.machine.sys.text.backlog_view.is_some();
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
-        if !manual || refresh || gfx.transition_frame.is_some() || self.shown.is_none() {
+        if !manual || refresh || has_overlay || gfx.transition_frame.is_some() || self.shown.is_none()
+        {
             let mut buf = self.shown.take().unwrap_or_else(|| Surface::new(0, 0));
             crate::screen::compose_into(&mut self.machine.sys, &mut buf);
             self.shown = Some(buf);
@@ -351,8 +360,178 @@ impl Engine {
                     | "slot menu"
                     | "system menu"
                     | "name entry"
+                    | "message box"
                     | "settings dialog"
             )
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::asm;
+    use crate::input::Button;
+    use crate::object::{Object, ObjectData};
+    use crate::select::{ObjectButtonSelect, PolledButtons};
+    use crate::surface::Rect;
+    use crate::ui::MessageBox;
+
+    fn test_engine() -> Engine {
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-engine-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Gameexe.ini"),
+            "#SCREENSIZE_MOD = 999\n#SCREENSIZE_X = 1280\n#SCREENSIZE_Y = 720\n\
+             #SEEN_START = 0\n#BTNOBJ.SE.000.HIT = -1\n#BTNOBJ.SE.000.PUSH = -1\n#BTNOBJ.SE.000.DECIDE = -1\n",
+        )
+        .unwrap();
+        let seen0 = crate::scenario::build(&asm::marker(0), &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        engine
+    }
+
+    #[test]
+    fn modal_message_box_over_polled_button_closes_without_stealing_or_clickthrough() {
+        let mut engine = test_engine();
+        // Open MessageBox first so we can render its exact cancel row hit rect,
+        // then place an active PolledButtons button directly underneath it.
+        engine.machine.push_long_op(Box::new(MessageBox::new(
+            "Exit".into(),
+            "Quit game?".into(),
+            true,
+        )));
+        engine.tick(16);
+        let _ = engine.render();
+        let cancel_rect = engine
+            .machine
+            .sys
+            .ui
+            .overlay
+            .as_ref()
+            .expect("overlay visible")
+            .hit_rects
+            .iter()
+            .find(|(row, ..)| *row == 1)
+            .copied()
+            .expect("cancel row hit rect");
+        let cx = cancel_rect.1 + 40;
+        let cy = cancel_rect.2 + cancel_rect.4 / 2;
+
+        // Place an active polled button directly beneath the cancel label.
+        let mut bg_btn = Object::new(ObjectData::Rect(Rect::new(0, 0, 200, 80)));
+        bg_btn.params.visible = true;
+        bg_btn.params.x = cx - 40;
+        bg_btn.params.y = cy - 40;
+        bg_btn.params.button.is_button = 1;
+        bg_btn.params.button.group = 0;
+        bg_btn.params.button.number = 1;
+        engine.machine.sys.gfx.fg[5] = Some(bg_btn);
+        engine.machine.sys.polled_buttons = Some(PolledButtons::new(0));
+
+        // Split-frame click (move + down + 100ms hold + up) directly on Cancel label.
+        engine.machine.sys.input.mouse = (cx, cy);
+        engine.tick(16);
+        engine.input(InputEvent::Press(Button::Left));
+        engine.tick(16);
+        // PolledButtons must not steal press while overlay is open.
+        assert_eq!(
+            engine.machine.sys.polled_buttons.as_ref().unwrap().pushed(None),
+            -1
+        );
+        assert!(engine.machine.sys.ui.overlay.is_some());
+
+        // Hold for ~100ms, then release.
+        for _ in 0..5 {
+            engine.tick(16);
+        }
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+
+        // Dialog closed with Cancel (store == 1), and underlying polled button was NOT decided.
+        assert!(engine.machine.sys.ui.overlay.is_none());
+        assert_eq!(engine.machine.store, 1);
+        assert_eq!(
+            engine
+                .machine
+                .sys
+                .polled_buttons
+                .as_mut()
+                .unwrap()
+                .take_decided(None),
+            -2
+        );
+
+        // Subsequent frame with no new click also stays idle (no leaked click-through).
+        engine.tick(16);
+        assert_eq!(
+            engine
+                .machine
+                .sys
+                .polled_buttons
+                .as_mut()
+                .unwrap()
+                .take_decided(None),
+            -2
+        );
+
+        // Now verify right-click cancel followed by delayed left/right release
+        // also cannot click through to PolledButtons or ObjectButtonSelect.
+        engine.machine.halted = false;
+        engine.machine.store = -99;
+        engine.machine.push_long_op(Box::new(MessageBox::new(
+            "Exit".into(),
+            "Quit game?".into(),
+            true,
+        )));
+        engine.tick(16);
+        let _ = engine.render();
+        engine.input(InputEvent::Press(Button::Right));
+        engine.tick(16);
+        assert!(engine.machine.sys.ui.overlay.is_none());
+        assert_eq!(engine.machine.store, 1);
+        engine.input(InputEvent::Release(Button::Right));
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert_eq!(
+            engine
+                .machine
+                .sys
+                .polled_buttons
+                .as_mut()
+                .unwrap()
+                .take_decided(None),
+            -2
+        );
+
+        // Verify ObjectButtonSelect also rejects unpaired Release(Left) on button 1.
+        engine.machine.halted = false;
+        engine.machine.sys.polled_buttons = None;
+        engine.machine.store = -99;
+        engine
+            .machine
+            .push_long_op(Box::new(ObjectButtonSelect::new(0, true)));
+        engine.tick(16);
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert_eq!(engine.machine.store, -99);
+        assert!(engine.waiting_for_input());
+        // Paired Press + Release decides button 1.
+        engine.input(InputEvent::Press(Button::Left));
+        engine.tick(16);
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert_eq!(engine.machine.store, 1);
     }
 }

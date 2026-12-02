@@ -50,6 +50,8 @@ pub struct Overlay {
     pub scroll: usize,
     /// Rows the renderer laid out: `(row index, x, y, w, h)`.
     pub hit_rects: Vec<(usize, i32, i32, i32, i32)>,
+    /// Row currently pressed down by the left mouse button (for paired release).
+    pub pressed_row: Option<usize>,
     /// Text being edited, with a caret.
     pub editing: Option<String>,
 }
@@ -168,11 +170,12 @@ fn navigate(machine: &mut Machine, overlay: &mut Overlay) -> Option<Option<usize
         return Some(None);
     }
     let (mx, my) = machine.sys.input.mouse;
-    if let Some(&(row, ..)) = overlay
+    let hovered = overlay
         .hit_rects
         .iter()
         .find(|(_, x, y, w, h)| mx >= *x && my >= *y && mx < x + w && my < y + h)
-    {
+        .map(|entry| entry.0);
+    if let Some(row) = hovered {
         overlay.selected = row;
     }
     let events = std::mem::take(&mut machine.sys.input.events);
@@ -191,33 +194,43 @@ fn navigate(machine: &mut Machine, overlay: &mut Overlay) -> Option<Option<usize
             InputEvent::KeyDown(Key::PageDown) => {
                 overlay.selected = (overlay.selected + 10).min(count - 1);
             }
-            InputEvent::KeyDown(Key::Enter | Key::Space) | InputEvent::Press(Button::Left) => {
-                let hit = matches!(event, InputEvent::Press(Button::Left))
-                    .then(|| {
-                        overlay
-                            .hit_rects
-                            .iter()
-                            .find(|(_, x, y, w, h)| {
-                                mx >= *x && my >= *y && mx < x + w && my < y + h
-                            })
-                            .map(|entry| entry.0)
-                    })
-                    .flatten();
-                let chosen = hit.unwrap_or(overlay.selected);
-                if matches!(event, InputEvent::Press(Button::Left)) && hit.is_none() {
-                    continue;
+            InputEvent::KeyDown(Key::Enter | Key::Space) => {
+                overlay.pressed_row = None;
+                if overlay
+                    .rows
+                    .get(overlay.selected)
+                    .is_some_and(|row| row.enabled)
+                {
+                    result = Some(Some(overlay.selected));
+                    break;
                 }
-                if overlay.rows.get(chosen).is_some_and(|row| row.enabled) {
+            }
+            InputEvent::Press(Button::Left) => {
+                overlay.pressed_row = hovered
+                    .filter(|&row| overlay.rows.get(row).is_some_and(|entry| entry.enabled));
+            }
+            InputEvent::Release(Button::Left) => {
+                let pressed = overlay.pressed_row.take();
+                if let Some(chosen) = hovered
+                    && pressed == Some(chosen)
+                    && overlay.rows.get(chosen).is_some_and(|row| row.enabled)
+                {
                     result = Some(Some(chosen));
                     break;
                 }
             }
             InputEvent::KeyDown(Key::Escape) | InputEvent::Press(Button::Right) => {
+                overlay.pressed_row = None;
                 result = Some(None);
                 break;
             }
             _ => {}
         }
+    }
+    if result.is_some() {
+        overlay.pressed_row = None;
+        machine.sys.input.flush_clicks();
+        machine.sys.gfx.refresh_requested = true;
     }
     // Keep the selection visible in a ten-row window.
     if overlay.selected < overlay.scroll {
