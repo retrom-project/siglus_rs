@@ -20,18 +20,23 @@ use crate::sound::Pcm;
 use crate::surface::{Rect, Surface};
 
 const CHUNK: usize = 256 * 1024;
-/// Stepped-mode input read size per demux feed.
-const STEPPED_VIDEO_CHUNK: usize = 8 * 1024;
+/// Stepped-mode input read size per demux feed (matches `game_fs` Range buffer).
+const STEPPED_CHUNK: usize = 64 * 1024;
 /// Maximum input bytes scanned per tick while waiting for a stepped video frame.
-const STEPPED_VIDEO_MAX_BYTES_PER_TICK: usize = 256 * 1024;
+const STEPPED_MAX_BYTES_PER_TICK: usize = 256 * 1024;
 /// Maximum video frames decoded in a single tick in stepped mode.
 const STEPPED_MAX_FRAMES_PER_TICK: usize = 2;
-/// Maximum audio bytes fed per tick before movie start in stepped mode.
-const STEPPED_AUDIO_CHUNKS_PER_TICK: usize = 4;
-/// Cap decoded movie audio PCM to avoid unbounded memory usage.
-const MAX_AUDIO_PCM_SAMPLES: usize = 32 * 1024 * 1024;
-/// Longest wait for the audio track before starting without it.
+/// Longest wait for the audio track on threaded native playback before starting without it.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const AUDIO_WAIT_MS: u64 = 3000;
+
+/// One decoded floating-point audio chunk produced by stepped single-pass movie decoding.
+#[derive(Debug, Clone)]
+pub struct MovieAudioChunk {
+    pub rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
 
 struct VideoFrame {
     pts_ms: i64,
@@ -58,15 +63,16 @@ fn frame_to_video_frame(
     VideoFrame { pts_ms, surface }
 }
 
-/// Non-blocking stepped MPEG-1/2 decoder used on `wasm32` (and tested natively).
+/// Non-blocking single-pass stepped MPEG-1/2 A/V decoder used on `wasm32`
+/// (and tested natively). Reads each file range exactly once and emits both
+/// video frames and incremental audio chunks without blocking on a full-file
+/// audio pre-scan.
 struct SteppedDecoder {
     per_frame: f64,
     size: Option<(i32, i32)>,
-    audio_file: Option<Box<dyn game_fs::ReadSeek>>,
+    file: Option<Box<dyn game_fs::ReadSeek>>,
     audio_pipeline: na_mpeg2_decoder::MpegAudioPipeline,
-    audio_pcm: Pcm,
-    audio_done: bool,
-    video_file: Option<Box<dyn game_fs::ReadSeek>>,
+    pending_audio: VecDeque<MovieAudioChunk>,
     demux: na_mpeg2_decoder::Demuxer,
     decoder: na_mpeg2_decoder::Decoder,
     packets: VecDeque<na_mpeg2_decoder::Packet>,
@@ -112,26 +118,18 @@ fn is_mpeg_stream(head: &[u8]) -> bool {
 impl SteppedDecoder {
     fn open(path: &Path) -> Self {
         let (per_frame, size, supported) = stream_info(path);
-        let audio_file = if supported {
+        let file = if supported {
             game_fs::open(path).ok()
         } else {
             None
         };
-        let video_file = if supported {
-            game_fs::open(path).ok()
-        } else {
-            None
-        };
-        let video_done = video_file.is_none();
-        let audio_done = audio_file.is_none();
+        let video_done = file.is_none();
         Self {
             per_frame,
             size,
-            audio_file,
+            file,
             audio_pipeline: na_mpeg2_decoder::MpegAudioPipeline::new(),
-            audio_pcm: Pcm::default(),
-            audio_done,
-            video_file,
+            pending_audio: VecDeque::new(),
             demux: na_mpeg2_decoder::Demuxer::new_auto(),
             decoder: na_mpeg2_decoder::Decoder::new(),
             packets: VecDeque::new(),
@@ -144,61 +142,12 @@ impl SteppedDecoder {
         }
     }
 
-    /// Advances incremental audio extraction by a bounded chunk budget.
-    /// Returns `Some(pcm_opt)` once audio decoding has finished.
-    fn step_audio(&mut self) -> Option<Option<Pcm>> {
-        if self.audio_done {
-            let pcm = std::mem::take(&mut self.audio_pcm);
-            return Some((!pcm.samples.is_empty()).then_some(pcm));
-        }
-        let Some(file) = self.audio_file.as_mut() else {
-            self.audio_done = true;
-            return Some(None);
-        };
-        let mut buffer = vec![0u8; CHUNK];
-        for _ in 0..STEPPED_AUDIO_CHUNKS_PER_TICK {
-            if self.audio_pcm.samples.len() >= MAX_AUDIO_PCM_SAMPLES {
-                self.audio_done = true;
-                self.audio_file = None;
-                break;
-            }
-            match file.read(&mut buffer) {
-                Ok(0) | Err(_) => {
-                    self.audio_done = true;
-                    self.audio_file = None;
-                    break;
-                }
-                Ok(read) => {
-                    let pcm = &mut self.audio_pcm;
-                    let _ = self.audio_pipeline.push_with(&buffer[..read], None, |chunk| {
-                        pcm.rate = chunk.sample_rate;
-                        pcm.channels = chunk.channels;
-                        let remaining = MAX_AUDIO_PCM_SAMPLES.saturating_sub(pcm.samples.len());
-                        pcm.samples.extend(
-                            chunk
-                                .samples
-                                .iter()
-                                .take(remaining)
-                                .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16),
-                        );
-                    });
-                }
-            }
-        }
-        if self.audio_done {
-            let pcm = std::mem::take(&mut self.audio_pcm);
-            Some((!pcm.samples.is_empty()).then_some(pcm))
-        } else {
-            None
-        }
+    fn drain_audio(&mut self, out: &mut Vec<MovieAudioChunk>) {
+        out.extend(self.pending_audio.drain(..));
     }
 
-    fn cancel_audio(&mut self) {
-        self.audio_file = None;
-        self.audio_done = true;
-    }
-
-    /// Pulls at most one decoded video frame within a bounded per-tick I/O budget.
+    /// Pulls at most one decoded video frame within a bounded per-tick I/O budget,
+    /// decoding interleaved MPEG/AC-3/LPCM audio from the same single-pass reads.
     /// Returns `Ok(Some(frame))`, `Ok(None)` if budget was reached without a new frame
     /// yet, or `Err(())` once the video stream has ended.
     fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, ()> {
@@ -206,7 +155,7 @@ impl SteppedDecoder {
             return Err(());
         }
         let mut bytes_read = 0usize;
-        let mut buffer = [0u8; STEPPED_VIDEO_CHUNK];
+        let mut buffer = vec![0u8; STEPPED_CHUNK];
         loop {
             let frame = if let Some(frame) = self.tail.pop_front() {
                 Some(frame)
@@ -215,7 +164,7 @@ impl SteppedDecoder {
                     Ok(mut frames) => frames.pop(),
                     Err(_) => {
                         self.video_done = true;
-                        self.video_file = None;
+                        self.file = None;
                         return Err(());
                     }
                 }
@@ -234,23 +183,34 @@ impl SteppedDecoder {
                         .is_err()
                     {
                         self.video_done = true;
-                        self.video_file = None;
+                        self.file = None;
                         return Err(());
                     }
                 }
                 continue;
             }
-            if let Some(file) = self.video_file.as_mut() {
-                if bytes_read >= STEPPED_VIDEO_MAX_BYTES_PER_TICK {
+            if let Some(file) = self.file.as_mut() {
+                if bytes_read >= STEPPED_MAX_BYTES_PER_TICK {
                     return Ok(None);
                 }
                 match file.read(&mut buffer) {
                     Ok(0) | Err(_) => {
-                        self.video_file = None;
+                        self.file = None;
                     }
                     Ok(read) => {
                         bytes_read += read;
-                        self.packets.extend(self.demux.push(&buffer[..read], None));
+                        let slice = &buffer[..read];
+                        self.packets.extend(self.demux.push(slice, None));
+                        let pending_audio = &mut self.pending_audio;
+                        let _ = self.audio_pipeline.push_with(slice, None, |chunk| {
+                            if !chunk.samples.is_empty() && chunk.sample_rate > 0 && chunk.channels > 0 {
+                                pending_audio.push_back(MovieAudioChunk {
+                                    rate: chunk.sample_rate,
+                                    channels: chunk.channels,
+                                    samples: chunk.samples,
+                                });
+                            }
+                        });
                         continue;
                     }
                 }
@@ -275,12 +235,11 @@ impl SteppedDecoder {
     }
 
     fn stop(&mut self) {
-        self.audio_file = None;
-        self.video_file = None;
-        self.audio_done = true;
+        self.file = None;
         self.video_done = true;
         self.packets.clear();
         self.tail.clear();
+        self.pending_audio.clear();
     }
 }
 
@@ -461,6 +420,18 @@ impl Movie {
         self.started.is_some()
     }
 
+    /// Drains any newly decoded incremental audio chunks produced by the
+    /// single-pass stepped decoder.
+    pub fn drain_audio_chunks(&mut self) -> Vec<MovieAudioChunk> {
+        let mut out = Vec::new();
+        match &mut self.backend {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Backend::Threaded { .. } => {}
+            Backend::Stepped(stepped) => stepped.drain_audio(&mut out),
+        }
+        out
+    }
+
     /// Advances to `now`; false once the movie has ended.
     pub fn update(&mut self, now: u64) -> bool {
         if self.started.is_none() {
@@ -480,19 +451,11 @@ impl Movie {
                         self.started = Some(now);
                     }
                 },
-                Backend::Stepped(stepped) => match stepped.step_audio() {
-                    Some(pcm) => {
-                        self.audio_ready = pcm;
-                        self.started = Some(now);
-                    }
-                    None if now < self.created + AUDIO_WAIT_MS => {
-                        return true;
-                    }
-                    None => {
-                        stepped.cancel_audio();
-                        self.started = Some(now);
-                    }
-                },
+                Backend::Stepped(_) => {
+                    // Single-pass streaming starts immediately without waiting
+                    // to download the entire movie audio track up front.
+                    self.started = Some(now);
+                }
             }
         }
         let elapsed = now.saturating_sub(self.started.expect("started")) as i64;

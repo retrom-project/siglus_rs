@@ -7,8 +7,10 @@
 //! `bgmWait` and `koeWait` behave identically with or without an audio
 //! device (and deterministically under the virtual clock).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "horizon"))]
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 
@@ -17,11 +19,21 @@ use crate::resource::{Kind, Resources};
 use crate::settings::{Settings, channel};
 
 #[cfg(not(target_os = "horizon"))]
+use kira::OutputDestination;
+#[cfg(not(target_os = "horizon"))]
+use kira::clock::clock_info::ClockInfoProvider;
+#[cfg(not(target_os = "horizon"))]
+use kira::Frame;
+#[cfg(not(target_os = "horizon"))]
 use kira::manager::backend::DefaultBackend;
 #[cfg(not(target_os = "horizon"))]
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_os = "horizon"))]
+use kira::modulator::value_provider::ModulatorValueProvider;
+#[cfg(not(target_os = "horizon"))]
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
+#[cfg(not(target_os = "horizon"))]
+use kira::sound::{Sound as KiraSound, SoundData as KiraSoundData};
 #[cfg(not(target_os = "horizon"))]
 use kira::tween::Tween;
 
@@ -468,6 +480,140 @@ impl Ramp {
     }
 }
 
+/// Lock-friendly ring state for single-pass stepped movie audio playback.
+#[cfg(not(target_os = "horizon"))]
+struct MovieStreamState {
+    rate: u32,
+    volume: f64,
+    paused: bool,
+    stopped: bool,
+    frames: VecDeque<[f32; 2]>,
+}
+
+#[cfg(not(target_os = "horizon"))]
+impl MovieStreamState {
+    /// Bound queued movie PCM (~6 seconds at 48 kHz) so memory stays flat.
+    const MAX_FRAMES: usize = 48_000 * 6;
+
+    fn new(rate: u32, volume: f64, paused: bool) -> Self {
+        Self {
+            rate,
+            volume,
+            paused,
+            stopped: false,
+            frames: VecDeque::with_capacity(16_384),
+        }
+    }
+
+    fn push_interleaved(&mut self, channels: u16, samples: &[f32]) {
+        let ch = usize::from(channels.max(1));
+        for chunk in samples.chunks_exact(ch) {
+            if self.frames.len() >= Self::MAX_FRAMES {
+                self.frames.pop_front();
+            }
+            let left = chunk[0].clamp(-1.0, 1.0);
+            let right = if ch >= 2 {
+                chunk[1].clamp(-1.0, 1.0)
+            } else {
+                left
+            };
+            self.frames.push_back([left, right]);
+        }
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+struct MovieStreamData {
+    state: Arc<Mutex<MovieStreamState>>,
+}
+
+#[cfg(not(target_os = "horizon"))]
+struct MovieStreamSound {
+    state: Arc<Mutex<MovieStreamState>>,
+    current: [f32; 2],
+    next: [f32; 2],
+    has_samples: bool,
+    phase: f64,
+    stopped: bool,
+}
+
+#[cfg(not(target_os = "horizon"))]
+impl KiraSoundData for MovieStreamData {
+    type Error = ();
+    type Handle = ();
+
+    fn into_sound(self) -> Result<(Box<dyn KiraSound>, Self::Handle), Self::Error> {
+        Ok((
+            Box::new(MovieStreamSound {
+                state: self.state,
+                current: [0.0, 0.0],
+                next: [0.0, 0.0],
+                has_samples: false,
+                phase: 0.0,
+                stopped: false,
+            }),
+            (),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+impl KiraSound for MovieStreamSound {
+    fn output_destination(&mut self) -> OutputDestination {
+        OutputDestination::Track(kira::track::TrackId::Main)
+    }
+
+    fn process(
+        &mut self,
+        dt: f64,
+        _clock_info_provider: &ClockInfoProvider,
+        _modulator_value_provider: &ModulatorValueProvider,
+    ) -> Frame {
+        let Ok(mut state) = self.state.try_lock() else {
+            return Frame::ZERO;
+        };
+        if state.stopped {
+            self.stopped = true;
+            return Frame::ZERO;
+        }
+        if state.paused {
+            return Frame::ZERO;
+        }
+        if !self.has_samples {
+            let Some(first) = state.frames.pop_front() else {
+                return Frame::ZERO;
+            };
+            self.current = first;
+            self.next = state.frames.front().copied().unwrap_or(first);
+            self.has_samples = true;
+            self.phase = 0.0;
+        }
+        let t = self.phase as f32;
+        let vol = state.volume as f32;
+        let out = Frame::new(
+            (self.current[0] + (self.next[0] - self.current[0]) * t) * vol,
+            (self.current[1] + (self.next[1] - self.current[1]) * t) * vol,
+        );
+        self.phase += dt * f64::from(state.rate);
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            if let Some(sample) = state.frames.pop_front() {
+                self.current = sample;
+                self.next = state.frames.front().copied().unwrap_or(sample);
+            } else {
+                self.has_samples = false;
+                self.phase = 0.0;
+                break;
+            }
+        }
+        out
+    }
+
+    fn finished(&self) -> bool {
+        self.stopped
+    }
+}
+
 pub const WAV_CHANNELS: usize = 16;
 
 pub struct Sound {
@@ -489,6 +635,8 @@ pub struct Sound {
     koe: Option<Voice>,
     se: Vec<Voice>,
     movie: Option<Voice>,
+    #[cfg(not(target_os = "horizon"))]
+    movie_stream: Option<Arc<Mutex<MovieStreamState>>>,
     /// Script volumes (`bgmSetVolume` etc.).
     bgm_volume: Ramp,
     wav_volume: [Ramp; WAV_CHANNELS],
@@ -574,6 +722,8 @@ impl Sound {
             koe: None,
             se: Vec::new(),
             movie: None,
+            #[cfg(not(target_os = "horizon"))]
+            movie_stream: None,
             bgm_volume: Ramp::fixed(255),
             wav_volume: [Ramp::fixed(255); WAV_CHANNELS],
             koe_volume: Ramp::fixed(255),
@@ -618,6 +768,11 @@ impl Sound {
                         handle.resume(Tween::default());
                     }
                 }
+            }
+            if let Some(stream) = &self.movie_stream
+                && let Ok(mut state) = stream.lock()
+            {
+                state.paused = paused;
             }
         }
     }
@@ -1064,13 +1219,72 @@ impl Sound {
 
     /// A movie's sound track (at the music volume).
     pub fn movie_play(&mut self, settings: &Settings, now: u64, pcm: &Pcm) {
-        Self::stop(self.movie.take(), 0);
+        self.movie_stop();
         let volume = self.volume_of(settings, channel::BGM, now, 255);
         self.movie = Some(self.start(pcm, false, volume, 0, now));
     }
 
+    /// Appends decoded stereo/mono PCM frames to a live streaming movie sound
+    /// (used by stepped single-pass movie playback on `wasm32` without spawning
+    /// decode threads or pre-downloading the whole file).
+    #[allow(unused_variables)]
+    pub fn movie_push_stream(
+        &mut self,
+        settings: &Settings,
+        now: u64,
+        rate: u32,
+        channels: u16,
+        samples: &[f32],
+    ) {
+        if rate == 0 || channels == 0 || samples.is_empty() {
+            return;
+        }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            if self.manager.is_none() {
+                return;
+            }
+            let volume = self.volume_of(settings, channel::BGM, now, 255);
+            let need_new = self
+                .movie_stream
+                .as_ref()
+                .and_then(|s| s.lock().ok())
+                .is_none_or(|state| state.stopped || state.rate != rate);
+            if need_new {
+                self.movie_stop();
+                let state = Arc::new(Mutex::new(MovieStreamState::new(
+                    rate,
+                    volume,
+                    self.host_paused,
+                )));
+                let data = MovieStreamData {
+                    state: state.clone(),
+                };
+                if let Some(manager) = self.manager.as_mut()
+                    && manager.play(data).is_ok()
+                {
+                    self.movie_stream = Some(state);
+                }
+            }
+            if let Some(stream) = &self.movie_stream
+                && let Ok(mut state) = stream.lock()
+            {
+                state.volume = volume;
+                state.paused = self.host_paused;
+                state.push_interleaved(channels, samples);
+            }
+        }
+    }
+
     pub fn movie_stop(&mut self) {
         Self::stop(self.movie.take(), 0);
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(stream) = self.movie_stream.take()
+            && let Ok(mut state) = stream.lock()
+        {
+            state.stopped = true;
+            state.frames.clear();
+        }
     }
 
     // ---- housekeeping ---------------------------------------------------------
@@ -1152,6 +1366,11 @@ impl Sound {
                 }
             }
             set(&mut self.movie, wanted[3 + WAV_CHANNELS]);
+            if let Some(stream) = &self.movie_stream
+                && let Ok(mut state) = stream.lock()
+            {
+                state.volume = wanted[3 + WAV_CHANNELS];
+            }
             self.applied = wanted;
         }
     }

@@ -361,6 +361,16 @@ impl System {
                 self.sound.movie_play(&self.settings, now, &pcm);
             }
         }
+        let stream_chunks = movie.drain_audio_chunks();
+        for chunk in stream_chunks {
+            self.sound.movie_push_stream(
+                &self.settings,
+                now,
+                chunk.rate,
+                chunk.channels,
+                &chunk.samples,
+            );
+        }
         if !running {
             let movie = self.movie.take().expect("present");
             self.sound.movie_stop();

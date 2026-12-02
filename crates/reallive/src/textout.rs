@@ -453,14 +453,18 @@ pub fn interpret_names(text: &str, name: impl Fn(bool, usize) -> String) -> Stri
     out
 }
 
-/// Opens a window if it is closed (with its opening animation).
+/// Opens a window if it is closed or currently running a closing animation.
 pub fn open_window(sys: &mut System, index: usize) {
-    if sys.text.states[index].visible {
+    let state = &sys.text.states[index];
+    if state.visible && !matches!(state.animation, Some((_, false))) {
         return;
     }
     let config = &sys.text.windows[index];
     let now = sys.clock.now();
-    let animate = config.anm_enabled && config.open_anm_mod != 0 && config.open_anm_time > 0;
+    let animate = !sys.should_fast_forward()
+        && config.anm_enabled
+        && config.open_anm_mod != 0
+        && config.open_anm_time > 0;
     let state = &mut sys.text.states[index];
     state.visible = true;
     state.animation = animate.then_some((now, true));
@@ -473,7 +477,10 @@ pub fn close_window(sys: &mut System, index: usize) {
     }
     let config = &sys.text.windows[index];
     let now = sys.clock.now();
-    let animate = config.anm_enabled && config.close_anm_mod != 0 && config.close_anm_time > 0;
+    let animate = !sys.should_fast_forward()
+        && config.anm_enabled
+        && config.close_anm_mod != 0
+        && config.close_anm_time > 0;
     let luby = config.luby_size;
     if index == sys.text.active {
         sys.text.commit_page();
@@ -1427,5 +1434,38 @@ mod tests {
         let wrapped = chars.iter().find(|p| p.y > 0).unwrap();
         // Indented to just after the opening quote (name + quote).
         assert_eq!(wrapped.x, 20);
+    }
+
+    #[test]
+    fn open_window_cancels_in_progress_closing_animation() {
+        let exe = crate::gameexe::Gameexe::parse(
+            "#WINDOW.000.OPEN_ANM_MOD=1\n#WINDOW.000.OPEN_ANM_TIME=200\n\
+             #WINDOW.000.CLOSE_ANM_MOD=1\n#WINDOW.000.CLOSE_ANM_TIME=200\n",
+        );
+        let mut sys = System::new(
+            Rc::new(exe),
+            std::path::PathBuf::new(),
+            crate::system::SystemOptions {
+                virtual_clock: true,
+                audio: false,
+                persist: false,
+                save_dir: None,
+                nls: crate::nls::Nls::Sjis,
+                fonts: false,
+            },
+        );
+        open_window(&mut sys, 0);
+        sys.clock.advance(250);
+        close_window(&mut sys, 0);
+        assert!(sys.text.states[0].visible);
+        assert!(matches!(sys.text.states[0].animation, Some((_, false))));
+
+        open_window(&mut sys, 0);
+        assert!(sys.text.states[0].visible);
+        assert!(!matches!(sys.text.states[0].animation, Some((_, false))));
+        sys.clock.advance(250);
+        let geom = geometry(&mut sys, 0);
+        assert!(animation_state(&mut sys, 0, &geom).is_some());
+        assert!(sys.text.states[0].visible);
     }
 }

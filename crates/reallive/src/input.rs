@@ -56,6 +56,11 @@ pub struct Input {
     /// `GetCursorPos` button states (left, right): 0 nothing, 1 pressed,
     /// 2 released since the last `FlushClick`.
     pub button_state: [i32; 2],
+    /// Whether `button_state[side] == 1` has been observed by `GetCursorPos`
+    /// or survived a frame tick, so same-frame press+release clicks report
+    /// `1` on the first frame and `2` on the next instead of skipping `1`.
+    button_press_seen: [bool; 2],
+    button_pending_release: [bool; 2],
     /// RealLive key-table codes (see [`key_code`]) held now.
     pub keys_held: std::collections::BTreeSet<i32>,
     /// Key-table codes pressed since `CLEAR_KEYTABLE` cleared them.
@@ -111,18 +116,32 @@ impl Input {
             InputEvent::Press(Button::Left) => {
                 self.left_held = true;
                 self.button_state = [1, 0];
+                self.button_press_seen = [false, false];
+                self.button_pending_release = [false, false];
             }
             InputEvent::Release(Button::Left) => {
                 self.left_held = false;
-                self.button_state[0] = 2;
+                if self.button_state[0] == 1 && !self.button_press_seen[0] {
+                    self.button_pending_release[0] = true;
+                } else {
+                    self.button_state[0] = 2;
+                    self.button_pending_release[0] = false;
+                }
             }
             InputEvent::Press(Button::Right) => {
                 self.right_held = true;
                 self.button_state = [0, 1];
+                self.button_press_seen = [false, false];
+                self.button_pending_release = [false, false];
             }
             InputEvent::Release(Button::Right) => {
                 self.right_held = false;
-                self.button_state[1] = 2;
+                if self.button_state[1] == 1 && !self.button_press_seen[1] {
+                    self.button_pending_release[1] = true;
+                } else {
+                    self.button_state[1] = 2;
+                    self.button_pending_release[1] = false;
+                }
             }
             InputEvent::KeyDown(Key::Ctrl) => self.ctrl = true,
             InputEvent::KeyUp(Key::Ctrl) => self.ctrl = false,
@@ -224,6 +243,17 @@ impl Input {
         !self.events.is_empty()
     }
 
+    /// Reads `GetCursorPos` button states (left, right), marking any active
+    /// press as observed so a subsequent release can immediately report `2`.
+    pub fn read_button_state(&mut self) -> [i32; 2] {
+        for side in 0..2 {
+            if self.button_state[side] == 1 {
+                self.button_press_seen[side] = true;
+            }
+        }
+        self.button_state
+    }
+
     /// Drops all pending clicks (`FlushClick`).
     pub fn flush_clicks(&mut self) {
         self.events.retain(|event| {
@@ -234,10 +264,51 @@ impl Input {
         });
         self.last_click = None;
         self.button_state = [0, 0];
+        self.button_press_seen = [false, false];
+        self.button_pending_release = [false, false];
     }
 
-    /// End of frame: unconsumed events expire.
+    /// End of frame: unconsumed events expire and any deferred same-frame
+    /// button release advances from `1` (pressed) to `2` (released).
     pub fn end_frame(&mut self) {
         self.events.clear();
+        for side in 0..2 {
+            if self.button_pending_release[side] {
+                self.button_state[side] = 2;
+                self.button_pending_release[side] = false;
+                self.button_press_seen[side] = false;
+            } else if self.button_state[side] == 1 {
+                self.button_press_seen[side] = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_frame_click_reports_press_then_release_for_get_cursor_pos() {
+        let mut input = Input::default();
+        input.push(InputEvent::Press(Button::Left));
+        input.push(InputEvent::Release(Button::Left));
+        // Frame 1 sees 1 (pressed), never skipping straight to 2.
+        assert_eq!(input.read_button_state(), [1, 0]);
+        input.end_frame();
+        // Frame 2 sees 2 (released) until FlushClick.
+        assert_eq!(input.read_button_state(), [2, 0]);
+        input.flush_clicks();
+        assert_eq!(input.read_button_state(), [0, 0]);
+    }
+
+    #[test]
+    fn held_click_transitions_immediately_on_later_release() {
+        let mut input = Input::default();
+        input.push(InputEvent::Press(Button::Right));
+        assert_eq!(input.read_button_state(), [0, 1]);
+        input.end_frame();
+        input.push(InputEvent::Release(Button::Right));
+        assert_eq!(input.read_button_state(), [0, 2]);
     }
 }

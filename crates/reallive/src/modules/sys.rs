@@ -550,7 +550,11 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         133 | 202 | 138 => {
             let (x, y) = machine.sys.input.mouse;
             // 1 pressed, 2 released (a click) until `FlushClick`.
-            let buttons = machine.sys.input.button_state;
+            let buttons = if op.opcode == 133 {
+                machine.sys.input.read_button_state()
+            } else {
+                machine.sys.input.button_state
+            };
             let mut values = vec![x, y];
             if op.opcode == 133 {
                 values.extend(buttons);
