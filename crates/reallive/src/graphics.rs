@@ -818,6 +818,8 @@ impl Graphics {
         self.haikei_queue.clear();
         self.haikei_ready.clear();
         self.flash = None;
+        self.draw_mode = DrawMode::Auto;
+        self.refresh_requested = true;
         self.dirty = true;
     }
 
@@ -933,6 +935,7 @@ impl Graphics {
             }
         }
         self.transition_frame = None;
+        self.refresh_requested = true;
         self.dirty = true;
         self.take_savepoint();
         Ok(())
@@ -1032,6 +1035,16 @@ mod haikei_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_restores_auto_draw_mode_and_requests_refresh() {
+        let mut gfx = Graphics::new(&Gameexe::default(), FontSet::empty());
+        gfx.draw_mode = DrawMode::Manual;
+        gfx.refresh_requested = false;
+        gfx.reset();
+        assert_eq!(gfx.draw_mode, DrawMode::Auto);
+        assert!(gfx.refresh_requested);
+    }
 
     #[test]
     fn pixel_compression_round_trips() {
