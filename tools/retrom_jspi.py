@@ -11,7 +11,7 @@ def once(source, old, new):
     return source.replace(old, new)
 
 
-def enable_jspi(source):
+def enable_jspi(source, *, require_framebuffer=False):
     for name in ["siglusReadFileRange", "siglusRenameFile"]:
         pattern = (r"(__wbg_" + name + r"_[a-z0-9]+): function\(\) \{ return handleError\(function \(([^)]*)\) \{\n"
                    r"            (?:const ret = )?" + name + r"\(([^\n]*)\);\n"
@@ -26,7 +26,7 @@ def enable_jspi(source):
     # Hover and key processing can load resources too. Every mutable host entry
     # must be a promise root, not just the frame loop and checkpoint writer.
     class_entries = [
-        ("RetromGame", [
+        ("RetromGame", True, [
             ("static create(prepared)", "retromgame_create"),
             ("step(dt_ms)", "retromgame_step"),
             ("persist()", "retromgame_persist"),
@@ -38,7 +38,7 @@ def enable_jspi(source):
             ("paused(paused)", "retromgame_paused"),
             ("stop()", "retromgame_stop"),
         ]),
-        ("RetromFramebufferGame", [
+        ("RetromFramebufferGame", require_framebuffer, [
             ("static create(engine, nls)", "retromframebuffergame_create"),
             ("step(dt_ms)", "retromframebuffergame_step"),
             ("persist()", "retromframebuffergame_persist"),
@@ -55,10 +55,12 @@ def enable_jspi(source):
         ("export function siglus_wasm_vfs_read_len(path)", "siglus_wasm_vfs_read_len"),
     ]
     exports = []
-    for class_name, entries in class_entries:
+    for class_name, required, entries in class_entries:
         host = re.search(r"export class " + class_name + r" \{[\s\S]*?\n\}", source)
         if host is None:
-            raise ValueError("SIGLUS_JSPI_GLUE_MISMATCH: " + class_name)
+            if required:
+                raise ValueError("SIGLUS_JSPI_GLUE_MISMATCH: " + class_name)
+            continue
         original_host = host.group()
         converted_host = original_host
         for signature, export in entries:

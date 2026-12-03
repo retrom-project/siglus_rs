@@ -89,7 +89,7 @@ def main():
         run(bindgen, str(target_dir / "wasm32-unknown-unknown/release/game_launcher.wasm"),
             "--target", "web", "--out-name", "siglus_scene_vm", "--out-dir", str(staging / "retrom/pkg"))
         glue = staging / "retrom/pkg/siglus_scene_vm.js"
-        glue.write_text(enable_jspi(glue.read_text()))
+        glue.write_text(enable_jspi(glue.read_text(), require_framebuffer=True))
         for name in ("bridge.mjs", "project.mjs"):
             shutil.copyfile(ROOT / "platform/retrom" / name, staging / "retrom" / name)
         (staging / "wasm").mkdir()
