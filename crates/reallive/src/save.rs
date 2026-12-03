@@ -45,6 +45,20 @@ fn global_path(machine: &Machine) -> PathBuf {
     save_dir(machine).join("global.sav")
 }
 
+/// Returns true if any non-empty slot save file (`saveNNN.sav`) exists.
+pub fn has_any_save(machine: &Machine) -> bool {
+    let dir = save_dir(machine);
+    let Ok(entries) = game_fs::read_dir(&dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("save")
+            && name.ends_with(".sav")
+            && game_fs::file_len(entry.path()).unwrap_or(0) > 0
+    })
+}
+
 fn now_date() -> [i32; 8] {
     use chrono::{Datelike, Local, Timelike};
     let now = Local::now();

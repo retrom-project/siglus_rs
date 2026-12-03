@@ -63,20 +63,79 @@ fn find_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
-/// `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the game root is
-/// the usual fallback.
-fn find_archive(root: &Path, gameexe: &Gameexe) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+/// Locates `Gameexe.ini` or a renamed root `*.ini` containing `#`-directives.
+fn find_gameexe_ini(root: &Path) -> Option<PathBuf> {
+    if let Some(exact) = find_case_insensitive(root, "Gameexe.ini") {
+        return Some(exact);
+    }
+    let mut candidates: Vec<PathBuf> = game_fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".ini") && lower != "setup.ini" && lower != "save.ini"
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().find(|path| {
+        let head = game_fs::read_head(path, 8192);
+        if head.is_empty() {
+            return false;
+        }
+        let directives = head
+            .split(|&b| b == b'\n')
+            .filter(|line| {
+                let trimmed = line
+                    .iter()
+                    .copied()
+                    .skip_while(|b| b.is_ascii_whitespace())
+                    .collect::<Vec<_>>();
+                trimmed.starts_with(b"#")
+            })
+            .count();
+        directives >= 2
+    })
+}
+
+/// `SEEN.CHS` / `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the
+/// game root is the usual fallback. When `explicit_nls` is not explicitly
+/// Shift-JIS, `SEEN.CHS` (used by Simplified Chinese patches) is preferred
+/// over `SEEN.TXT`.
+fn find_archive(root: &Path, gameexe: &Gameexe, explicit_nls: Option<Nls>) -> Option<PathBuf> {
+    let prefer_chs = explicit_nls != Some(Nls::Sjis);
+    let mut dirs = Vec::new();
+    let mut configured_file = None;
     if let Some(entry) = gameexe.get("FOLDNAME.TXT") {
         let strs = entry.strs();
         let folder = strs.first().copied().unwrap_or("");
-        let file = strs.get(1).copied().unwrap_or("SEEN.TXT");
-        if let Some(dir) = find_case_insensitive(root, folder) {
-            candidates.push((dir, file.to_owned()));
+        if let Some(file) = strs.get(1).copied().filter(|s| !s.is_empty()) {
+            configured_file = Some(file.to_owned());
         }
-        candidates.push((root.to_path_buf(), file.to_owned()));
+        if !folder.is_empty()
+            && let Some(dir) = find_case_insensitive(root, folder)
+        {
+            dirs.push(dir);
+        }
     }
-    candidates.push((root.to_path_buf(), "SEEN.TXT".to_owned()));
+    dirs.push(root.to_path_buf());
+
+    let mut candidates = Vec::new();
+    for dir in &dirs {
+        if prefer_chs {
+            candidates.push((dir.clone(), "SEEN.CHS".to_owned()));
+        }
+        if let Some(file) = &configured_file {
+            candidates.push((dir.clone(), file.clone()));
+        }
+        candidates.push((dir.clone(), "SEEN.TXT".to_owned()));
+        if !prefer_chs {
+            candidates.push((dir.clone(), "SEEN.CHS".to_owned()));
+        }
+    }
     candidates
         .into_iter()
         .find_map(|(dir, file)| find_case_insensitive(&dir, &file))
@@ -102,17 +161,23 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     pub fn open(options: EngineOptions) -> Result<Self> {
         let root = options.root.clone();
-        let ini = find_case_insensitive(&root, "Gameexe.ini")
+        let ini = find_gameexe_ini(&root)
             .with_context(|| format!("reallive: no Gameexe.ini in {}", root.display()))?;
         let configured = options.nls.unwrap_or_default();
         let gameexe = Gameexe::open(&ini, configured)?;
-        let seen = find_archive(&root, &gameexe)
+        let seen = find_archive(&root, &gameexe, options.nls)
             .with_context(|| format!("reallive: no SEEN.TXT under {}", root.display()))?;
+        let is_chs_archive = seen
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"));
         let regname = gameexe.str("REGNAME").unwrap_or("").to_owned();
         let mut archive = Archive::open(&seen, &regname, configured)?;
         let nls = match options.nls {
             Some(nls) => nls,
-            None => archive.probable_encoding().unwrap_or(configured),
+            None => archive
+                .probable_encoding()
+                .unwrap_or(if is_chs_archive { Nls::Gbk } else { configured }),
         };
         let gameexe = if nls != configured {
             archive = Archive::open(&seen, &regname, nls)?;
@@ -169,14 +234,23 @@ impl Engine {
                     machine.push_long_op(Box::new(menu));
                 }
                 Request::SettingsDialog(index) => {
-                    machine.note_unimplemented(format!("settings dialog {index}"));
+                    let dialog = crate::ui::SettingsDialog::new(machine, index);
+                    machine.push_long_op(Box::new(dialog));
                 }
                 Request::OpenFile(path) => self.files_to_open.push(path),
             }
         }
-        if let Some(mut polled) = machine.sys.polled_buttons.take() {
-            polled.update(&mut machine.sys);
-            machine.sys.polled_buttons = Some(polled);
+        machine
+            .sys
+            .ui
+            .handle_inputs(machine.sys.input.mouse, &mut machine.sys.input.events);
+        if machine.sys.ui.overlay.is_none() && machine.sys.text.backlog_view.is_none() {
+            if let Some(mut polled) = machine.sys.polled_buttons.take() {
+                polled.update(&mut machine.sys);
+                machine.sys.polled_buttons = Some(polled);
+            }
+        } else if let Some(polled) = machine.sys.polled_buttons.as_mut() {
+            polled.clear_pushed();
         }
         self.call_interrupt();
         let machine = &mut self.machine;
@@ -216,10 +290,12 @@ impl Engine {
     }
 
     pub fn render(&mut self) -> Surface {
+        let has_overlay = self.machine.sys.ui.overlay.is_some()
+            || self.machine.sys.text.backlog_view.is_some();
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
-        if manual && !refresh && gfx.transition_frame.is_none() {
+        if manual && !refresh && !has_overlay && gfx.transition_frame.is_none() {
             if let Some(frame) = &self.shown {
                 return frame.clone();
             }
@@ -227,6 +303,46 @@ impl Engine {
         let frame = crate::screen::compose(&mut self.machine.sys);
         self.shown = Some(frame.clone());
         frame
+    }
+
+    /// Writes the current RGBA8 frame into `rgba`, reusing its allocation and
+    /// skipping redundant full-frame allocations/clones across frames.
+    pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
+        let has_overlay = self.machine.sys.ui.overlay.is_some()
+            || self.machine.sys.text.backlog_view.is_some();
+        let gfx = &mut self.machine.sys.gfx;
+        let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
+        let refresh = std::mem::take(&mut gfx.refresh_requested);
+        if !manual || refresh || has_overlay || gfx.transition_frame.is_some() || self.shown.is_none()
+        {
+            let mut buf = self.shown.take().unwrap_or_else(|| Surface::new(0, 0));
+            crate::screen::compose_into(&mut self.machine.sys, &mut buf);
+            self.shown = Some(buf);
+        }
+        if let Some(frame) = &self.shown {
+            if rgba.len() != frame.rgba.len() {
+                rgba.resize(frame.rgba.len(), 0);
+            }
+            rgba.copy_from_slice(&frame.rgba);
+        }
+    }
+
+    pub fn has_save_progress(&self) -> bool {
+        crate::save::has_any_save(&self.machine)
+    }
+
+    pub fn persist(&mut self) {
+        if self.has_save_progress() {
+            let _ = crate::save::save_global(&self.machine);
+        }
+    }
+
+    pub fn set_host_volume(&mut self, volume: f64) {
+        self.machine.sys.sound.set_host_volume(volume);
+    }
+
+    pub fn set_host_paused(&mut self, paused: bool) {
+        self.machine.sys.sound.set_host_paused(paused);
     }
 
     pub fn finished(&self) -> bool {
@@ -237,7 +353,185 @@ impl Engine {
     pub fn waiting_for_input(&self) -> bool {
         matches!(
             self.machine.current_long_op().map(|op| op.name()),
-            Some("pause" | "select" | "select_objbtn" | "slot menu" | "system menu" | "name entry")
+            Some(
+                "pause"
+                    | "select"
+                    | "select_objbtn"
+                    | "slot menu"
+                    | "system menu"
+                    | "name entry"
+                    | "message box"
+                    | "settings dialog"
+            )
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::asm;
+    use crate::input::Button;
+    use crate::object::{Object, ObjectData};
+    use crate::select::{ObjectButtonSelect, PolledButtons};
+    use crate::surface::Rect;
+    use crate::ui::MessageBox;
+
+    fn test_engine() -> Engine {
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-engine-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Gameexe.ini"),
+            "#SCREENSIZE_MOD = 999\n#SCREENSIZE_X = 1280\n#SCREENSIZE_Y = 720\n\
+             #SEEN_START = 0\n#BTNOBJ.SE.000.HIT = -1\n#BTNOBJ.SE.000.PUSH = -1\n#BTNOBJ.SE.000.DECIDE = -1\n",
+        )
+        .unwrap();
+        let seen0 = crate::scenario::build(&asm::marker(0), &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        engine
+    }
+
+    #[test]
+    fn modal_message_box_over_polled_button_closes_without_stealing_or_clickthrough() {
+        let mut engine = test_engine();
+        // Open MessageBox first so we can render its exact cancel row hit rect,
+        // then place an active PolledButtons button directly underneath it.
+        engine.machine.push_long_op(Box::new(MessageBox::new(
+            "Exit".into(),
+            "Quit game?".into(),
+            true,
+        )));
+        engine.tick(16);
+        let _ = engine.render();
+        let cancel_rect = engine
+            .machine
+            .sys
+            .ui
+            .overlay
+            .as_ref()
+            .expect("overlay visible")
+            .hit_rects
+            .iter()
+            .find(|(row, ..)| *row == 1)
+            .copied()
+            .expect("cancel row hit rect");
+        let cx = cancel_rect.1 + 40;
+        let cy = cancel_rect.2 + cancel_rect.4 / 2;
+
+        // Place an active polled button directly beneath the cancel label.
+        let mut bg_btn = Object::new(ObjectData::Rect(Rect::new(0, 0, 200, 80)));
+        bg_btn.params.visible = true;
+        bg_btn.params.x = cx - 40;
+        bg_btn.params.y = cy - 40;
+        bg_btn.params.button.is_button = 1;
+        bg_btn.params.button.group = 0;
+        bg_btn.params.button.number = 1;
+        engine.machine.sys.gfx.fg[5] = Some(bg_btn);
+        engine.machine.sys.polled_buttons = Some(PolledButtons::new(0));
+
+        // Split-frame click (move + down + 100ms hold + up) directly on Cancel label.
+        engine.machine.sys.input.mouse = (cx, cy);
+        engine.tick(16);
+        engine.input(InputEvent::Press(Button::Left));
+        engine.tick(16);
+        // PolledButtons must not steal press while overlay is open.
+        assert_eq!(
+            engine.machine.sys.polled_buttons.as_ref().unwrap().pushed(None),
+            -1
+        );
+        assert!(engine.machine.sys.ui.overlay.is_some());
+
+        // Hold for ~100ms, then release.
+        for _ in 0..5 {
+            engine.tick(16);
+        }
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+
+        // Dialog closed with Cancel (store == 1), and underlying polled button was NOT decided.
+        assert!(engine.machine.sys.ui.overlay.is_none());
+        assert_eq!(engine.machine.store, 1);
+        assert_eq!(
+            engine
+                .machine
+                .sys
+                .polled_buttons
+                .as_mut()
+                .unwrap()
+                .take_decided(None),
+            -2
+        );
+
+        // Subsequent frame with no new click also stays idle (no leaked click-through).
+        engine.tick(16);
+        assert_eq!(
+            engine
+                .machine
+                .sys
+                .polled_buttons
+                .as_mut()
+                .unwrap()
+                .take_decided(None),
+            -2
+        );
+
+        // Now verify right-click cancel followed by delayed left/right release
+        // also cannot click through to PolledButtons or ObjectButtonSelect.
+        engine.machine.halted = false;
+        engine.machine.store = -99;
+        engine.machine.push_long_op(Box::new(MessageBox::new(
+            "Exit".into(),
+            "Quit game?".into(),
+            true,
+        )));
+        engine.tick(16);
+        let _ = engine.render();
+        engine.input(InputEvent::Press(Button::Right));
+        engine.tick(16);
+        assert!(engine.machine.sys.ui.overlay.is_none());
+        assert_eq!(engine.machine.store, 1);
+        engine.input(InputEvent::Release(Button::Right));
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert_eq!(
+            engine
+                .machine
+                .sys
+                .polled_buttons
+                .as_mut()
+                .unwrap()
+                .take_decided(None),
+            -2
+        );
+
+        // Verify ObjectButtonSelect also rejects unpaired Release(Left) on button 1.
+        engine.machine.halted = false;
+        engine.machine.sys.polled_buttons = None;
+        engine.machine.store = -99;
+        engine
+            .machine
+            .push_long_op(Box::new(ObjectButtonSelect::new(0, true)));
+        engine.tick(16);
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert_eq!(engine.machine.store, -99);
+        assert!(engine.waiting_for_input());
+        // Paired Press + Release decides button 1.
+        engine.input(InputEvent::Press(Button::Left));
+        engine.tick(16);
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert_eq!(engine.machine.store, 1);
     }
 }

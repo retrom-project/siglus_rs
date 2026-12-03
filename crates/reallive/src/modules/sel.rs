@@ -42,23 +42,50 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             let op = ObjectButtonSelect::new(group, command.op.opcode == 14);
             machine.push_long_op(Box::new(op));
         }
-        // objbtn_init: nothing to prepare.
-        20 => {}
+        // select_btnobjinit(group) / select_btnobjinit()
+        20 => {
+            if command.params.first().is_some() {
+                let group = machine.int_param(command, 0)?;
+                if let Some(mut polled) = machine.sys.polled_buttons.take() {
+                    if polled.group == group {
+                        polled.reset(&mut machine.sys);
+                        machine.sys.polled_buttons = Some(polled);
+                    } else {
+                        polled.finish(&mut machine.sys);
+                    }
+                }
+            } else if let Some(mut polled) = machine.sys.polled_buttons.take() {
+                polled.finish(&mut machine.sys);
+            }
+        }
         // select_btnobjinitall / select_btnobjend
         21 | 23 => {
             if let Some(mut polled) = machine.sys.polled_buttons.take() {
                 polled.finish(&mut machine.sys);
             }
         }
-        // select_btnobjstart(group) / _with_right_click(group)
+        // select_btnobjstart(group[, cancel_mod]) / _with_right_click(group[, cancel_mod])
+        // Scripts commonly call this on every iteration of a polling loop, so
+        // keep any pending hover/push/decide state when the same group is active.
         22 | 122 => {
             let group = machine.int_param_or(command, 0, 0)?;
-            if let Some(mut polled) = machine.sys.polled_buttons.take() {
-                polled.finish(&mut machine.sys);
+            let cancel_mod = machine.int_param_or(command, 1, -1)?;
+            let right_click = command.op.opcode == 122;
+            let mut polled = match machine.sys.polled_buttons.take() {
+                Some(existing) if existing.group == group => existing,
+                Some(mut existing) => {
+                    existing.finish(&mut machine.sys);
+                    crate::select::PolledButtons::new(group)
+                }
+                None => crate::select::PolledButtons::new(group),
+            };
+            polled.right_click = right_click;
+            polled.cancel_mod = cancel_mod;
+            if machine.sys.ui.overlay.is_none() && machine.sys.text.backlog_view.is_none() {
+                polled.update(&mut machine.sys);
+            } else {
+                polled.clear_pushed();
             }
-            let mut polled = crate::select::PolledButtons::new(group);
-            polled.right_click = command.op.opcode == 122;
-            polled.update(&mut machine.sys);
             machine.sys.polled_buttons = Some(polled);
         }
         // select_btnobjnow_hit / select_btnobjnow_decide
@@ -84,7 +111,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .sys
                 .polled_buttons
                 .as_mut()
-                .map_or(-1, |p| p.take_decided(right));
+                .map_or(-2, |p| p.take_decided(right));
         }
         _ => return machine.unimplemented(command),
     }

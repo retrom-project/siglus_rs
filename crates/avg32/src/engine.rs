@@ -23,6 +23,8 @@ pub struct EngineOptions {
     /// Text encoding of the scenario and configuration (Shift-JIS by
     /// default). It applies to the whole process.
     pub nls: Nls,
+    /// Detect text encoding from the game's `.ini` file when `true`.
+    pub auto_nls: bool,
 }
 
 impl Default for EngineOptions {
@@ -32,6 +34,7 @@ impl Default for EngineOptions {
             virtual_clock: false,
             persist: true,
             nls: Nls::default(),
+            auto_nls: false,
         }
     }
 }
@@ -45,8 +48,10 @@ pub struct Avg32Engine {
 
 impl Avg32Engine {
     pub fn open(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
-        crate::nls::set(options.nls);
-        let game = Avg32Game::open(root)?;
+        if !options.auto_nls {
+            crate::nls::set(options.nls);
+        }
+        let game = Avg32Game::open_with_auto_nls(root, options.auto_nls)?;
         let clock = if options.virtual_clock {
             Clock::Virtual(0)
         } else {
@@ -144,6 +149,31 @@ impl Avg32Engine {
     /// The frame to present (640x480 RGBA8).
     pub fn frame_rgba(&mut self) -> Vec<u8> {
         self.sys.frame_rgba()
+    }
+
+    /// Writes the frame to present (640x480 RGBA8) into `rgba`, reusing its buffer.
+    pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
+        self.sys.render_rgba_into(rgba);
+    }
+
+    pub fn save_file_name(&self) -> String {
+        self.sys.save_file_name()
+    }
+
+    pub fn has_save_progress(&self) -> bool {
+        self.sys.has_save_progress()
+    }
+
+    pub fn save_global_flags(&mut self) {
+        self.sys.save_global_flags();
+    }
+
+    pub fn set_host_volume(&mut self, volume: f64) {
+        self.sys.sound.set_host_volume(volume);
+    }
+
+    pub fn set_host_paused(&mut self, paused: bool) {
+        self.sys.sound.set_host_paused(paused);
     }
 
     pub fn window_title(&self) -> &str {

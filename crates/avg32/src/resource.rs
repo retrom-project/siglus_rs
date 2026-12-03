@@ -26,6 +26,7 @@ pub struct Avg32Resources {
     root: PathBuf,
     routes: BTreeMap<String, ResourceRoute>,
     archives: RefCell<BTreeMap<PathBuf, Rc<PaclArchive>>>,
+    listings: RefCell<BTreeMap<PathBuf, Vec<(String, PathBuf)>>>,
 }
 
 impl Avg32Resources {
@@ -50,6 +51,7 @@ impl Avg32Resources {
             root,
             routes,
             archives: RefCell::new(BTreeMap::new()),
+            listings: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -74,6 +76,41 @@ impl Avg32Resources {
         Ok(archive)
     }
 
+    fn find_cached_component(&self, directory: &Path, wanted: &str) -> Option<PathBuf> {
+        let mut listings = self.listings.borrow_mut();
+        let entries = listings.entry(directory.to_path_buf()).or_insert_with(|| {
+            game_fs::read_dir(directory)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_str()?.to_owned();
+                    Some((name, entry.path()))
+                })
+                .collect()
+        });
+        let find = |wanted: &str| {
+            entries
+                .iter()
+                .find_map(|(name, path)| name.eq_ignore_ascii_case(wanted).then(|| path.clone()))
+        };
+        find(wanted).or_else(|| find(&crate::nls::sjis_fallback(wanted)?))
+    }
+
+    fn find_cached(&self, directory: &Path, wanted: &Path) -> Option<PathBuf> {
+        let mut current = directory.to_path_buf();
+        let text = wanted.to_string_lossy();
+        for component in text.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".") {
+            if component == ".." {
+                current.pop();
+                continue;
+            }
+            current = self.find_cached_component(&current, component)?;
+        }
+        Some(current)
+    }
+
     /// Reads `name` routed by `kind` (which also supplies the default
     /// extension).  Packed routes fall back to loose files of the same
     /// directory so partially-extracted installs keep working.
@@ -84,7 +121,7 @@ impl Avg32Resources {
             .route(&kind)
             .ok_or_else(|| anyhow::anyhow!("avg32: no route for .{kind} files"))?;
         if let Some(archive_name) = &route.archive {
-            if let Some(archive_path) = find_case_insensitive(&route.directory, archive_name) {
+            if let Some(archive_path) = self.find_cached(&route.directory, archive_name) {
                 let archive = self.archive(&archive_path)?;
                 if archive.entry(&name).is_some() {
                     return archive.read(&name).with_context(|| {
@@ -93,8 +130,9 @@ impl Avg32Resources {
                 }
             }
         }
-        let path = find_case_insensitive(&route.directory, Path::new(&name))
-            .or_else(|| find_case_insensitive(&self.root, Path::new(&name)))
+        let path = self
+            .find_cached(&route.directory, Path::new(&name))
+            .or_else(|| self.find_cached(&self.root, Path::new(&name)))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "avg32: resource {name} was not found in {}",
@@ -105,7 +143,25 @@ impl Avg32Resources {
     }
 
     pub fn exists(&self, kind: &str, name: &str) -> bool {
-        self.read(kind, name).is_ok()
+        let kind = kind.trim_start_matches('.').to_ascii_uppercase();
+        let name = with_extension(name.trim(), &kind);
+        let Some(route) = self.route(&kind) else {
+            return false;
+        };
+        if let Some(archive_name) = &route.archive {
+            if let Some(archive_path) = self.find_cached(&route.directory, archive_name) {
+                if self
+                    .archive(&archive_path)
+                    .ok()
+                    .is_some_and(|archive| archive.entry(&name).is_some())
+                {
+                    return true;
+                }
+            }
+        }
+        self.find_cached(&route.directory, Path::new(&name))
+            .or_else(|| self.find_cached(&self.root, Path::new(&name)))
+            .is_some()
     }
 
     /// Path of a loose file (for streaming backends).
@@ -118,7 +174,7 @@ impl Avg32Resources {
             bail!("avg32: .{kind} is stored in a PACL archive, not a loose file");
         }
         let name = with_extension(name, &kind);
-        find_case_insensitive(&route.directory, Path::new(&name))
+        self.find_cached(&route.directory, Path::new(&name))
             .ok_or_else(|| anyhow::anyhow!("avg32: resource {name} was not found"))
     }
 }
@@ -135,17 +191,22 @@ fn resolve_dir(root: &Path, directory: &str) -> PathBuf {
 }
 
 pub fn with_extension(name: &str, extension: &str) -> String {
-    if extension == "***" || Path::new(name).extension().is_some() {
-        name.to_owned()
+    let normalized = name.replace('\\', "/");
+    if extension == "***" || Path::new(&normalized).extension().is_some() {
+        normalized
     } else {
-        format!("{name}.{extension}")
+        format!("{normalized}.{extension}")
     }
 }
 
 pub fn find_case_insensitive(directory: &Path, wanted: &Path) -> Option<PathBuf> {
     let mut current = directory.to_path_buf();
-    for component in wanted.components() {
-        let component = component.as_os_str().to_str()?;
+    let text = wanted.to_string_lossy();
+    for component in text.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".") {
+        if component == ".." {
+            current.pop();
+            continue;
+        }
         current = find_component(&current, component)?;
     }
     Some(current)

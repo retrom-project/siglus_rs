@@ -1,19 +1,105 @@
 //! File access for the game engines.
 //!
 //! On native targets every function is a thin wrapper around `std::fs`.  On
-//! the web (`wasm32-unknown-unknown`) there is no filesystem: the launcher
-//! page indexes the folder the user picked and exposes it through the same
-//! synchronous JavaScript functions the Siglus web port already uses
-//! (`siglusFileExists`, `siglusReadFile`, `siglusListDir`), plus
-//! `gameFsWrite`/`gameFsRemove` for save data.  Paths are then relative to
-//! the selected game root and use `/` separators.
+//! the web (`wasm32-unknown-unknown`) there is no filesystem: the host
+//! indexes the game directory and exposes metadata-only queries plus bounded
+//! JSPI range reads (`siglusFileExists`, `siglusFileSize`,
+//! `siglusReadFileRange`, `siglusListDir`) and writable overlay hooks
+//! (`siglusWriteFile`, `siglusCreateDir`, `siglusRemoveFile`).  Paths are
+//! relative to the game root and use `/` separators.
 
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+const RANGE_CHUNK_BYTES: usize = 256 * 1024;
+const READER_BUFFER_BYTES: usize = 64 * 1024;
 
 /// A readable, seekable file.
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
+
+/// Seekable reader over a range-fetch callback with a small read-ahead buffer.
+struct RangeReader<F> {
+    len: u64,
+    pos: u64,
+    buf_start: u64,
+    buf: Vec<u8>,
+    chunk_size: usize,
+    fetch: F,
+}
+
+impl<F> RangeReader<F>
+where
+    F: FnMut(u64, usize) -> io::Result<Vec<u8>>,
+{
+    fn new(len: u64, chunk_size: usize, fetch: F) -> Self {
+        Self {
+            len,
+            pos: 0,
+            buf_start: 0,
+            buf: Vec::new(),
+            chunk_size: chunk_size.max(1),
+            fetch,
+        }
+    }
+}
+
+impl<F> Read for RangeReader<F>
+where
+    F: FnMut(u64, usize) -> io::Result<Vec<u8>>,
+{
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let remaining = (self.len - self.pos) as usize;
+        let buf_end = self.buf_start.saturating_add(self.buf.len() as u64);
+        if self.pos >= self.buf_start && self.pos < buf_end {
+            let offset = (self.pos - self.buf_start) as usize;
+            let count = out.len().min(self.buf.len() - offset);
+            out[..count].copy_from_slice(&self.buf[offset..offset + count]);
+            self.pos += count as u64;
+            return Ok(count);
+        }
+        if out.len() >= self.chunk_size {
+            let want = out.len().min(remaining).min(RANGE_CHUNK_BYTES);
+            let data = (self.fetch)(self.pos, want)?;
+            let count = data.len().min(want);
+            out[..count].copy_from_slice(&data[..count]);
+            self.pos += count as u64;
+            return Ok(count);
+        }
+        let want = self.chunk_size.min(remaining);
+        let data = (self.fetch)(self.pos, want)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.buf_start = self.pos;
+        self.buf = data;
+        let count = out.len().min(self.buf.len());
+        out[..count].copy_from_slice(&self.buf[..count]);
+        self.pos += count as u64;
+        Ok(count)
+    }
+}
+
+impl<F> Seek for RangeReader<F> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let base: i128 = match style {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+        };
+        if base < 0 || base > i128::from(u64::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            ));
+        }
+        self.pos = base as u64;
+        Ok(self.pos)
+    }
+}
 
 /// One directory entry, shaped like [`std::fs::DirEntry`].
 #[derive(Debug, Clone)]
@@ -50,6 +136,27 @@ mod imp {
 
     pub fn read(path: &Path) -> io::Result<Vec<u8>> {
         fs::read(path)
+    }
+
+    pub fn read_range(path: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let mut file = fs::File::open(path)?;
+        let total = file.metadata()?.len();
+        if offset > total || length as u64 > total - offset {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("range {offset}+{length} out of bounds for {}", path.display()),
+            ));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(length)
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        out.resize(length, 0);
+        if length == 0 {
+            return Ok(out);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut out)?;
+        Ok(out)
     }
 
     pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -112,17 +219,21 @@ mod imp {
     extern "C" {
         #[wasm_bindgen(js_name = siglusFileExists)]
         fn js_exists(path: &str) -> bool;
-        #[wasm_bindgen(catch, js_name = siglusReadFile)]
-        fn js_read(path: &str) -> Result<Uint8Array, JsValue>;
+        #[wasm_bindgen(js_name = siglusFileSize)]
+        fn js_file_size(path: &str) -> f64;
+        #[wasm_bindgen(catch, js_name = siglusReadFileRange)]
+        fn js_read_range(path: &str, offset: f64, length: u32) -> Result<Uint8Array, JsValue>;
         #[wasm_bindgen(js_name = siglusListDir)]
         fn js_list(path: &str) -> Array;
-        #[wasm_bindgen(catch, js_name = gameFsWrite)]
+        #[wasm_bindgen(catch, js_name = siglusWriteFile)]
         fn js_write(path: &str, bytes: &[u8]) -> Result<(), JsValue>;
-        #[wasm_bindgen(catch, js_name = gameFsRemove)]
+        #[wasm_bindgen(catch, js_name = siglusCreateDir)]
+        fn js_create_dir(path: &str) -> Result<(), JsValue>;
+        #[wasm_bindgen(catch, js_name = siglusRemoveFile)]
         fn js_remove(path: &str) -> Result<(), JsValue>;
     }
 
-    /// Relative `/`-separated form used by the page's file index.
+    /// Relative `/`-separated form used by the host's file index.
     pub(crate) fn key(path: &Path) -> String {
         let text = path.to_string_lossy().replace('\\', "/");
         let mut parts: Vec<&str> = Vec::new();
@@ -141,7 +252,11 @@ mod imp {
     fn js_error(error: JsValue) -> io::Error {
         let text = error
             .as_string()
-            .or_else(|| js_sys::Error::from(error).message().as_string())
+            .or_else(|| {
+                js_sys::Reflect::get(&error, &JsValue::from_str("message"))
+                    .ok()?
+                    .as_string()
+            })
             .unwrap_or_else(|| "JavaScript error".to_owned());
         io::Error::other(text)
     }
@@ -160,20 +275,74 @@ mod imp {
             .collect()
     }
 
-    pub fn read(path: &Path) -> io::Result<Vec<u8>> {
-        let key = key(path);
-        if !js_exists(&key) {
+    fn key_file_len(key: &str, path: &Path) -> io::Result<u64> {
+        if key.is_empty() || !js_exists(key) {
             return Err(not_found(path));
         }
-        Ok(js_read(&key).map_err(js_error)?.to_vec())
+        let size = js_file_size(key);
+        if !size.is_finite() || size < 0.0 || size.fract() != 0.0 || size > 9_007_199_254_740_991.0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid browser resource size for {}", path.display()),
+            ));
+        }
+        Ok(size as u64)
+    }
+
+    fn read_key_range(key: &str, path: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let total = key_file_len(key, path)?;
+        if offset > total || length as u64 > total - offset {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("browser resource range out of bounds: {}", path.display()),
+            ));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(length)
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        out.resize(length, 0);
+        for (index, chunk) in out.chunks_mut(RANGE_CHUNK_BYTES).enumerate() {
+            let start = offset + (index * RANGE_CHUNK_BYTES) as u64;
+            let array = js_read_range(key, start as f64, chunk.len() as u32).map_err(js_error)?;
+            if array.length() as usize != chunk.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated browser resource range: {}", path.display()),
+                ));
+            }
+            array.copy_to(chunk);
+        }
+        Ok(out)
+    }
+
+    pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+        let key = key(path);
+        let total = key_file_len(&key, path)?;
+        let length = usize::try_from(total).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("browser resource too large to read whole: {}", path.display()),
+            )
+        })?;
+        read_key_range(&key, path, 0, length)
+    }
+
+    pub fn read_range(path: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let key = key(path);
+        read_key_range(&key, path, offset, length)
     }
 
     pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         js_write(&key(path), bytes).map_err(js_error)
     }
 
-    pub fn create_dir_all(_path: &Path) -> io::Result<()> {
-        Ok(())
+    pub fn create_dir_all(path: &Path) -> io::Result<()> {
+        let key = key(path);
+        if key.is_empty() {
+            return Ok(());
+        }
+        js_create_dir(&key).map_err(js_error)
     }
 
     pub fn remove_file(path: &Path) -> io::Result<()> {
@@ -229,11 +398,19 @@ mod imp {
     }
 
     pub fn file_len(path: &Path) -> io::Result<u64> {
-        Ok(read(path)?.len() as u64)
+        let key = key(path);
+        key_file_len(&key, path)
     }
 
     pub fn open(path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        Ok(Box::new(io::Cursor::new(read(path)?)))
+        let key = key(path);
+        let len = key_file_len(&key, path)?;
+        let display_path = path.to_path_buf();
+        Ok(Box::new(RangeReader::new(
+            len,
+            READER_BUFFER_BYTES,
+            move |offset, length| read_key_range(&key, &display_path, offset, length),
+        )))
     }
 
     pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
@@ -248,6 +425,10 @@ mod imp {
 
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     imp::read(path.as_ref())
+}
+
+pub fn read_range(path: impl AsRef<Path>, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    imp::read_range(path.as_ref(), offset, length)
 }
 
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
@@ -301,6 +482,8 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 
 static HOST_FONTS: std::sync::Mutex<Vec<std::sync::Arc<Vec<u8>>>> =
     std::sync::Mutex::new(Vec::new());
+static STATIC_HOST_FONTS: std::sync::Mutex<Vec<&'static [u8]>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Registers a font file supplied by the host app (for example the system
 /// CJK font on iOS, or a font the web page downloaded).  Engines try host
@@ -308,6 +491,18 @@ static HOST_FONTS: std::sync::Mutex<Vec<std::sync::Arc<Vec<u8>>>> =
 pub fn add_host_font(bytes: Vec<u8>) {
     if let Ok(mut fonts) = HOST_FONTS.lock() {
         fonts.push(std::sync::Arc::new(bytes));
+    }
+}
+
+/// Registers an embedded static font slice without copying its bytes.
+pub fn add_static_host_font(bytes: &'static [u8]) {
+    if let Ok(mut fonts) = STATIC_HOST_FONTS.lock() {
+        let already = fonts
+            .iter()
+            .any(|existing| existing.as_ptr() == bytes.as_ptr() && existing.len() == bytes.len());
+        if !already {
+            fonts.push(bytes);
+        }
     }
 }
 
@@ -333,6 +528,14 @@ pub fn host_fonts() -> Vec<std::sync::Arc<Vec<u8>>> {
         .unwrap_or_default()
 }
 
+/// Embedded static fonts registered with [`add_static_host_font`], oldest first.
+pub fn static_host_fonts() -> Vec<&'static [u8]> {
+    STATIC_HOST_FONTS
+        .lock()
+        .map(|fonts| fonts.clone())
+        .unwrap_or_default()
+}
+
 /// Well-known CJK system font files on Android.
 pub const ANDROID_CJK_FONTS: &[&str] = &[
     "/system/fonts/NotoSansCJK-Regular.ttc",
@@ -342,28 +545,38 @@ pub const ANDROID_CJK_FONTS: &[&str] = &[
     "/system/fonts/DroidSansFallback.ttf",
 ];
 
-/// Reads at most `len` bytes from the start of a file.
+/// Reads at most `len` bytes from the start of a file without downloading the rest.
 pub fn read_head(path: impl AsRef<Path>, len: usize) -> Vec<u8> {
-    let mut head = Vec::with_capacity(len);
-    if let Ok(file) = open(path) {
-        let _ = file.take(len as u64).read_to_end(&mut head);
+    let path = path.as_ref();
+    let Ok(total) = file_len(path) else {
+        return Vec::new();
+    };
+    let take = (len as u64).min(total) as usize;
+    if take == 0 {
+        return Vec::new();
     }
-    head
+    read_range(path, 0, take).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[test]
     fn native_round_trip() {
         let dir = std::env::temp_dir().join(format!("game-fs-{}", std::process::id()));
         let _ = remove_dir_all(&dir);
         create_dir_all(dir.join("sub")).unwrap();
-        write(dir.join("sub/a.bin"), b"hello").unwrap();
+        write(dir.join("sub/a.bin"), b"hello world").unwrap();
         assert!(is_dir(dir.join("sub")));
         assert!(is_file(dir.join("sub/a.bin")));
+        assert_eq!(file_len(dir.join("sub/a.bin")).unwrap(), 11);
         assert_eq!(read_head(dir.join("sub/a.bin"), 2), b"he");
+        assert_eq!(read_head(dir.join("sub/a.bin"), 64), b"hello world");
+        assert_eq!(read_range(dir.join("sub/a.bin"), 6, 5).unwrap(), b"world");
+        assert!(read_range(dir.join("sub/a.bin"), 8, 5).is_err());
         let names: Vec<_> = read_dir(dir.join("sub"))
             .unwrap()
             .flatten()
@@ -372,5 +585,39 @@ mod tests {
         assert_eq!(names, vec![std::ffi::OsString::from("a.bin")]);
         remove_dir_all(&dir).unwrap();
         assert!(!exists(&dir));
+    }
+
+    #[test]
+    fn range_reader_buffers_seeks_and_stays_bounded() {
+        let backing: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        let calls: Rc<RefCell<Vec<(u64, usize)>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls_ref = calls.clone();
+        let data_ref = backing.clone();
+        let mut reader = RangeReader::new(backing.len() as u64, 64, move |offset, len| {
+            calls_ref.borrow_mut().push((offset, len));
+            let start = offset as usize;
+            Ok(data_ref[start..start + len].to_vec())
+        });
+        // Opening performs zero range calls.
+        assert!(calls.borrow().is_empty());
+        // Seeking performs zero range calls.
+        assert_eq!(reader.seek(SeekFrom::Start(100)).unwrap(), 100);
+        assert!(calls.borrow().is_empty());
+        // Two small reads inside one 64-byte buffer trigger only one fetch.
+        let mut small = [0u8; 16];
+        reader.read_exact(&mut small).unwrap();
+        assert_eq!(small, &backing[100..116]);
+        reader.read_exact(&mut small).unwrap();
+        assert_eq!(small, &backing[116..132]);
+        assert_eq!(*calls.borrow(), vec![(100, 64)]);
+        // Seek from end and read directly.
+        assert_eq!(reader.seek(SeekFrom::End(-10)).unwrap(), 1014);
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, &backing[1014..]);
+        assert_eq!(*calls.borrow(), vec![(100, 64), (1014, 10)]);
+        // Negative seek errors cleanly.
+        assert!(reader.seek(SeekFrom::Start(0)).is_ok());
+        assert!(reader.seek(SeekFrom::Current(-1)).is_err());
     }
 }

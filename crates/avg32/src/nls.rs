@@ -191,6 +191,65 @@ pub fn decode_name(bytes: &[u8]) -> String {
         .unwrap_or_else(|| Nls::Sjis.decode(bytes))
 }
 
+/// Heuristically detects the encoding of a `Gameexe.ini`-format config file
+/// from its non-ASCII bytes (never from filenames or titles).
+pub fn detect_from_ini(bytes: &[u8]) -> Nls {
+    if !bytes.iter().any(|&b| b >= 0x80) {
+        return Nls::Sjis;
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return Nls::Utf8;
+    }
+    let mut sample = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if !line.iter().any(|&b| b >= 0x80) {
+            continue;
+        }
+        let mut inside = false;
+        for &byte in line {
+            if byte == b'"' {
+                inside = !inside;
+                if !inside {
+                    sample.push(b' ');
+                }
+            } else if inside {
+                sample.push(byte);
+            }
+        }
+    }
+    let slice = if sample.iter().any(|&b| b >= 0x80) {
+        sample.as_slice()
+    } else {
+        bytes
+    };
+    let score = |nls: Nls| -> i64 {
+        let (decoded, _, had_errors) = nls.encoding().decode(slice);
+        let mut total: i64 = if had_errors { -40 } else { 20 };
+        for ch in decoded.chars() {
+            match ch {
+                '\u{FFFD}' => total -= 80,
+                '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => total += 10,
+                '\u{FF61}'..='\u{FF9F}' => total -= 12,
+                '\u{4E00}'..='\u{9FFF}' => total += 2,
+                '\u{3000}'..='\u{303F}' | '\u{FF01}'..='\u{FF60}' => total += 3,
+                '\u{E000}'..='\u{F8FF}' => total -= 8,
+                _ => {}
+            }
+        }
+        total
+    };
+    let sjis = score(Nls::Sjis);
+    let gbk = score(Nls::Gbk);
+    let big5 = score(Nls::Big5);
+    if gbk > sjis && gbk >= big5 {
+        Nls::Gbk
+    } else if big5 > sjis && big5 > gbk {
+        Nls::Big5
+    } else {
+        Nls::Sjis
+    }
+}
+
 /// The Shift-JIS reading of a file name that was decoded with the current
 /// encoding, when it differs.
 pub fn sjis_fallback(name: &str) -> Option<String> {
@@ -234,5 +293,21 @@ mod tests {
         }
         assert_eq!(sjis_code('【'), Some(0x8179));
         assert_eq!(sjis_code('A'), Some(0x41));
+    }
+
+    #[test]
+    fn detects_ini_encoding() {
+        let gbk_ini = Nls::Gbk.encode(
+            "#CAPTION=\"简体中文测试版\"\n#SYSCOM.000=U:\"储存进度\"\n#SYSCOM.001=U:\"读取进度\"\n",
+        );
+        assert_eq!(detect_from_ini(&gbk_ini), Nls::Gbk);
+
+        let sjis_ini = Nls::Sjis.encode(
+            "#CAPTION=\"テスト\"\n#SYSCOM.000=U:\"セーブ\"\n#SYSCOM.001=U:\"ロード\"\n",
+        );
+        assert_eq!(detect_from_ini(&sjis_ini), Nls::Sjis);
+
+        let utf8_ini = "#CAPTION=\"中文测试\"\n".as_bytes();
+        assert_eq!(detect_from_ini(utf8_ini), Nls::Utf8);
     }
 }

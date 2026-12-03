@@ -493,7 +493,79 @@ impl System {
         self.mes.double_line = false;
         self.redraw_window_background();
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StarEscape {
+    ExFont { glyph: u8, len: usize },
+    Name { index: i32, len: usize },
+}
+
+/// Parses an AVG32 `＊Ａ..＊Ｚ` name substitution or `＊００..＊９９` external-glyph
+/// escape from `slice`.
+///
+/// Translated GBK/Big5/UTF-8 AVG32 scripts often keep the original Shift-JIS
+/// escape bytes (`0x81 0x96` followed by `0x82 0x60..=0x79` or
+/// `0x82 0x4f..=0x58`) because the patched Windows executable scans those raw
+/// bytes before locale decoding; handle both raw Shift-JIS escapes and native
+/// NLS-encoded `＊` escapes.
+fn parse_star_escape(slice: &[u8]) -> Option<StarEscape> {
+    if slice.len() >= 4 && slice[0] == 0x81 && slice[1] == 0x96 && slice[2] == 0x82 {
+        let code = slice[3];
+        if (0x60..=0x79).contains(&code) {
+            return Some(StarEscape::Name {
+                index: i32::from(code - 0x60),
+                len: 4,
+            });
+        }
+        if (0x4f..=0x58).contains(&code) {
+            let tens = i32::from(code - 0x4f);
+            let (ones, len) = if slice.len() >= 6
+                && slice[4] == 0x82
+                && (0x4f..=0x58).contains(&slice[5])
+            {
+                (i32::from(slice[5] - 0x4f), 6)
+            } else {
+                (0, 4)
+            };
+            return Some(StarEscape::ExFont {
+                glyph: (tens * 10 + ones).clamp(0, 255) as u8,
+                len,
+            });
+        }
+    }
+    let (character, length) = nls::char_at(slice);
+    if character != '＊' {
+        return None;
+    }
+    let length = length.max(1);
+    let (code, code_length) = nls::char_at(slice.get(length..).unwrap_or(&[]));
+    if ('０'..='９').contains(&code) {
+        let (ones, ones_length) =
+            nls::char_at(slice.get(length + code_length..).unwrap_or(&[]));
+        let tens = code as i32 - '０' as i32;
+        let ones = if ('０'..='９').contains(&ones) {
+            ones as i32 - '０' as i32
+        } else {
+            0
+        };
+        return Some(StarEscape::ExFont {
+            glyph: (tens * 10 + ones).clamp(0, 255) as u8,
+            len: length + code_length + ones_length,
+        });
+    }
+    let index = if code == '\0' {
+        0
+    } else {
+        code as i32 - 'Ａ' as i32
+    };
+    Some(StarEscape::Name {
+        index,
+        len: length + code_length,
+    })
+}
+
+impl System {
     /// Appends one text packet (`0xFE`
     /// half-width, `0xFF` full-width, or `0x0D` newline) with `＊Ａ`-style
     /// name and `＊００` external-glyph substitution.
@@ -513,28 +585,22 @@ impl System {
                 let rest = |at: usize| text.get(at..).unwrap_or(&[]);
                 let mut at = 0;
                 while at < text.len() {
-                    let (character, length) = nls::char_at(rest(at));
-                    let length = length.max(1);
-                    if character == '＊' {
-                        // `＊` + full-width letter/digit.
-                        let (code, code_length) = nls::char_at(rest(at + length));
-                        if ('０'..='９').contains(&code) {
-                            let (ones, ones_length) = nls::char_at(rest(at + length + code_length));
-                            let tens = code as i32 - '０' as i32;
-                            let ones = if ('０'..='９').contains(&ones) {
-                                ones as i32 - '０' as i32
-                            } else {
-                                0
-                            };
-                            self.mes.buf.extend_from_slice(&text[at..at + length]);
-                            self.mes.buf.push((tens * 10 + ones).clamp(0, 255) as u8);
-                            at += length + code_length + ones_length;
-                        } else {
-                            let name = self.name(code as i32 - 'Ａ' as i32).to_vec();
-                            self.mes.buf.extend_from_slice(&name);
-                            at += length + code_length;
+                    if let Some(escape) = parse_star_escape(rest(at)) {
+                        match escape {
+                            StarEscape::ExFont { glyph, len } => {
+                                self.mes.buf.extend_from_slice(&nls::encode("＊"));
+                                self.mes.buf.push(glyph);
+                                at += len.max(1);
+                            }
+                            StarEscape::Name { index, len } => {
+                                let name = self.name(index).to_vec();
+                                self.mes.buf.extend_from_slice(&name);
+                                at += len.max(1);
+                            }
                         }
                     } else {
+                        let (_, length) = nls::char_at(rest(at));
+                        let length = length.max(1);
                         self.mes
                             .buf
                             .extend_from_slice(&text[at..(at + length).min(text.len())]);
@@ -1207,18 +1273,12 @@ impl System {
         let mut item = Vec::new();
         let mut at = 0;
         while at < text.len() && text[at] != 0 {
-            let (character, length) = nls::char_at(&text[at..]);
-            let length = length.max(1);
-            if character == '＊' {
-                let (letter, letter_length) = nls::char_at(text.get(at + length..).unwrap_or(&[]));
-                let index = if letter == '\0' {
-                    0
-                } else {
-                    letter as i32 - 'Ａ' as i32
-                };
+            if let Some(StarEscape::Name { index, len }) = parse_star_escape(&text[at..]) {
                 item.extend_from_slice(self.name(index));
-                at += length + letter_length;
+                at += len.max(1);
             } else {
+                let (_, length) = nls::char_at(&text[at..]);
+                let length = length.max(1);
                 item.extend_from_slice(&text[at..(at + length).min(text.len())]);
                 at += length;
             }
@@ -1657,5 +1717,45 @@ impl System {
             self.gfx
                 .present(Rect::new(x, y, x + width, y + self.game.ini.font_y));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nls::Nls;
+
+    #[test]
+    fn star_escape_handles_raw_sjis_markers_under_gbk() {
+        let prev = nls::current();
+        nls::set(Nls::Gbk);
+        // Raw Shift-JIS `＊Ａ` (0x81 0x96 0x82 0x60) in a GBK scenario.
+        assert_eq!(
+            parse_star_escape(&[0x81, 0x96, 0x82, 0x60]),
+            Some(StarEscape::Name { index: 0, len: 4 })
+        );
+        // Raw Shift-JIS `＊Ｂ` (0x81 0x96 0x82 0x61).
+        assert_eq!(
+            parse_star_escape(&[0x81, 0x96, 0x82, 0x61]),
+            Some(StarEscape::Name { index: 1, len: 4 })
+        );
+        // Raw Shift-JIS `＊１２` external glyph.
+        assert_eq!(
+            parse_star_escape(&[0x81, 0x96, 0x82, 0x50, 0x82, 0x51]),
+            Some(StarEscape::ExFont { glyph: 12, len: 6 })
+        );
+        // Native GBK `＊Ａ` also works.
+        let gbk_star_a = Nls::Gbk.encode("＊Ａ");
+        assert_eq!(
+            parse_star_escape(&gbk_star_a),
+            Some(StarEscape::Name {
+                index: 0,
+                len: gbk_star_a.len()
+            })
+        );
+        // Ordinary GBK text starting with `仏` (0x81 0x96) not followed by 0x82 letter/digit is NOT misparsed.
+        let gbk_plain = Nls::Gbk.encode("仏教");
+        assert_eq!(parse_star_escape(&gbk_plain), None);
+        nls::set(prev);
     }
 }

@@ -92,8 +92,81 @@ fn draw_backlog(sys: &mut System, frame: &mut Surface, page: usize) {
     );
 }
 
+fn fill_rect(frame: &mut Surface, rect: Rect, colour: [u8; 3]) {
+    let rect = rect.intersect(&frame.rect());
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            let at = ((y * frame.width + x) * 4) as usize;
+            frame.rgba[at] = colour[0];
+            frame.rgba[at + 1] = colour[1];
+            frame.rgba[at + 2] = colour[2];
+            frame.rgba[at + 3] = 255;
+        }
+    }
+}
+
+fn stroke_rect(frame: &mut Surface, rect: Rect, colour: [u8; 3]) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    fill_rect(frame, Rect::new(rect.x, rect.y, rect.w, 1), colour);
+    fill_rect(
+        frame,
+        Rect::new(rect.x, rect.bottom() - 1, rect.w, 1),
+        colour,
+    );
+    fill_rect(frame, Rect::new(rect.x, rect.y, 1, rect.h), colour);
+    fill_rect(
+        frame,
+        Rect::new(rect.right() - 1, rect.y, 1, rect.h),
+        colour,
+    );
+}
+
+fn draw_inputs(sys: &mut System, frame: &mut Surface) {
+    if sys.ui.inputs.is_empty() {
+        return;
+    }
+    let focused = sys.ui.focused_input;
+    let inputs: Vec<(i32, crate::ui::InputBox)> = sys
+        .ui
+        .inputs
+        .iter()
+        .map(|(&id, input)| (id, input.clone()))
+        .collect();
+    for (id, input) in inputs {
+        let (x1, y1, x2, y2) = input.rect;
+        let lx = x1.min(x2);
+        let ty = y1.min(y2);
+        let w = (x1 - x2).abs().max(24);
+        let h = (y1 - y2).abs().max(20);
+        let rect = Rect::new(lx, ty, w, h);
+        let bg = input.background.map(|c| c.clamp(0, 255) as u8);
+        let fg = input.foreground.map(|c| c.clamp(0, 255) as u8);
+        let fg = if fg == bg { TEXT } else { fg };
+        fill_rect(frame, rect, bg);
+        stroke_rect(
+            frame,
+            rect,
+            if focused == Some(id) { HIGHLIGHT } else { DIM },
+        );
+        let size = if input.font_size > 0 {
+            input.font_size.clamp(10, (h - 4).max(10))
+        } else {
+            (h - 6).clamp(12, 24)
+        };
+        let mut label = input.text;
+        if focused == Some(id) {
+            label.push('_');
+        }
+        let ty_text = ty + ((h - size) / 2).max(2);
+        text(sys, frame, &label, lx + 4, ty_text, size, fg);
+    }
+}
+
 /// Draws the active dialog (if any) and records its hit rectangles.
 pub fn draw_overlay(sys: &mut System, frame: &mut Surface) {
+    draw_inputs(sys, frame);
     if let Some(page) = sys.text.backlog_view {
         draw_backlog(sys, frame, page);
     }
@@ -103,29 +176,38 @@ pub fn draw_overlay(sys: &mut System, frame: &mut Surface) {
     let (w, h) = (frame.width, frame.height);
     let size = (h / 26).clamp(12, 28);
     let row_h = size * 3 / 2;
+    let title_lines: Vec<String> = overlay
+        .title
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let header_rows = title_lines.len().max(1) as i32;
     let visible = overlay.rows.len().min(10);
     let box_w = (w * 3 / 4).max(200).min(w);
-    let box_h = row_h * (visible as i32 + 2) + size;
+    let box_h = row_h * (visible as i32 + header_rows + 1) + size;
     let bx = (w - box_w) / 2;
     let by = ((h - box_h) / 2).max(0);
     darken(frame, Rect::new(bx, by, box_w, box_h), 190);
-    let title = overlay.title.clone();
-    text(
-        sys,
-        frame,
-        &title,
-        bx + size,
-        by + size / 2,
-        size,
-        HIGHLIGHT,
-    );
+    for (i, line) in title_lines.iter().enumerate() {
+        text(
+            sys,
+            frame,
+            line,
+            bx + size,
+            by + size / 2 + i as i32 * row_h,
+            size,
+            HIGHLIGHT,
+        );
+    }
     overlay.hit_rects.clear();
     let first = overlay
         .scroll
         .min(overlay.rows.len().saturating_sub(visible));
     for (slot, index) in (first..first + visible).enumerate() {
         let row = overlay.rows[index].clone();
-        let y = by + row_h * (slot as i32 + 1) + size / 2;
+        let y = by + row_h * (slot as i32 + header_rows) + size / 2;
         let rect = Rect::new(bx + size / 2, y - size / 4, box_w - size, row_h);
         if index == overlay.selected {
             darken(frame, rect, 120);

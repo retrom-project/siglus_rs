@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use ab_glyph::{Font, FontVec, PxScale, point};
+use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, point};
 use encoding_rs::SHIFT_JIS;
 
 /// One rasterised glyph: an 8-bit coverage map positioned relative to the
@@ -28,7 +28,7 @@ pub trait GlyphSource {
 }
 
 pub struct TrueTypeFont {
-    font: FontVec,
+    font: FontArc,
     cache: HashMap<(char, u32), Option<Rc<GlyphBitmap>>>,
 }
 
@@ -41,58 +41,97 @@ impl std::fmt::Debug for TrueTypeFont {
 }
 
 impl TrueTypeFont {
+    /// Loads a zero-copy face from a static slice (or collection).
+    pub fn from_static_slice(bytes: &'static [u8]) -> Option<Self> {
+        let count = if bytes.starts_with(b"ttcf") { 16 } else { 1 };
+        (0..count)
+            .find_map(|index| {
+                let font = FontRef::try_from_slice_and_index(bytes, index).ok()?;
+                (font.glyph_id('あ').0 != 0).then(|| Self {
+                    font: FontArc::from(font),
+                    cache: HashMap::new(),
+                })
+            })
+            .or_else(|| {
+                FontRef::try_from_slice(bytes).ok().map(|font| Self {
+                    font: FontArc::from(font),
+                    cache: HashMap::new(),
+                })
+            })
+    }
+
     /// Loads the first face of a font file or collection that contains
     /// Japanese kana.
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        if !bytes.starts_with(b"ttcf") {
+            let font = FontVec::try_from_vec(bytes).ok()?;
+            return (font.glyph_id('あ').0 != 0).then(|| Self {
+                font: FontArc::from(font),
+                cache: HashMap::new(),
+            });
+        }
         (0..16).find_map(|index| {
             let font = FontVec::try_from_vec_and_index(bytes.clone(), index).ok()?;
             (font.glyph_id('あ').0 != 0).then(|| Self {
-                font,
+                font: FontArc::from(font),
                 cache: HashMap::new(),
             })
         })
     }
 
-    /// A Japanese system font, preferring `AVG32_FONT` when it is set.
+    /// A Japanese system font, preferring host-supplied fonts and `AVG32_FONT`.
     pub fn load_system() -> Option<Self> {
+        if let Some(font) = game_fs::static_host_fonts()
+            .into_iter()
+            .find_map(Self::from_static_slice)
+        {
+            return Some(font);
+        }
         if let Some(font) = game_fs::host_fonts()
             .into_iter()
             .find_map(|bytes| Self::from_bytes(bytes.as_ref().clone()))
         {
             return Some(font);
         }
-        if let Some(path) = std::env::var_os("AVG32_FONT") {
-            if let Some(font) = game_fs::read(path).ok().and_then(Self::from_bytes) {
-                return Some(font);
-            }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            return None;
         }
-        const CANDIDATES: &[&str] = &[
-            // macOS
-            "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
-            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-            "/System/Library/Fonts/Supplemental/Osaka.ttf",
-            "/Library/Fonts/Osaka.ttf",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/Library/Fonts/Arial Unicode.ttf",
-            // Windows
-            r"C:\Windows\Fonts\msgothic.ttc",
-            r"C:\Windows\Fonts\YuGothM.ttc",
-            r"C:\Windows\Fonts\meiryo.ttc",
-            // Linux / BSD
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-            "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf",
-            "/usr/share/fonts/ipa-gothic/ipag.ttf",
-            // Nintendo Switch romfs
-            "romfs:/font.ttf",
-        ];
-        CANDIDATES
-            .iter()
-            .chain(game_fs::ANDROID_CJK_FONTS)
-            .find_map(|path| game_fs::read(path).ok().and_then(Self::from_bytes))
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            if let Some(path) = std::env::var_os("AVG32_FONT") {
+                if let Some(font) = game_fs::read(path).ok().and_then(Self::from_bytes) {
+                    return Some(font);
+                }
+            }
+            const CANDIDATES: &[&str] = &[
+                // macOS
+                "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                "/System/Library/Fonts/Supplemental/Osaka.ttf",
+                "/Library/Fonts/Osaka.ttf",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+                // Windows
+                r"C:\Windows\Fonts\msgothic.ttc",
+                r"C:\Windows\Fonts\YuGothM.ttc",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                // Linux / BSD
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+                "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf",
+                "/usr/share/fonts/ipa-gothic/ipag.ttf",
+                // Nintendo Switch romfs
+                "romfs:/font.ttf",
+            ];
+            CANDIDATES
+                .iter()
+                .chain(game_fs::ANDROID_CJK_FONTS)
+                .find_map(|path| game_fs::read(path).ok().and_then(Self::from_bytes))
+        }
     }
 }
 

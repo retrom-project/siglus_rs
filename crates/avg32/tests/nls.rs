@@ -59,6 +59,7 @@ fn gbk_text_layout_and_sjis_file_name_fallback() {
             virtual_clock: true,
             persist: false,
             nls: Nls::Gbk,
+            auto_nls: false,
         },
     )
     .unwrap();

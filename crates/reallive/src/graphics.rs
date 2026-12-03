@@ -13,7 +13,9 @@ use anyhow::{Context, Result, anyhow};
 use crate::font::FontSet;
 use crate::gameexe::Gameexe;
 use crate::image::Image;
-use crate::object::{OBJECT_COUNT, Object, ObjectData, RenderContext};
+use crate::object::{
+    ButtonActionFrame, ButtonActionSet, OBJECT_COUNT, Object, ObjectData, RenderContext,
+};
 use crate::resource::{Kind, Resources};
 use crate::serial::{Reader, Writer};
 use crate::surface::{Rect, Surface};
@@ -179,6 +181,8 @@ pub struct Graphics {
     pub images: HashMap<String, Rc<Image>>,
     /// `#COLOR_TABLE`.
     pub colours: Vec<[u8; 3]>,
+    /// `#BTNOBJ.ACTION.nnn.{NORMAL,HIT,PUSH,RPUSH,STATE1,STATE2}`.
+    pub btn_actions: HashMap<i32, ButtonActionSet>,
     pub object_settings: HashMap<i32, ObjectSettings>,
     pub default_object_settings: ObjectSettings,
     pub draw_mode: DrawMode,
@@ -285,6 +289,33 @@ impl Graphics {
                 _ => {}
             }
         }
+        let mut btn_actions: HashMap<i32, ButtonActionSet> = HashMap::new();
+        for entry in gameexe.filter("BTNOBJ.ACTION.") {
+            let parts = entry.key_parts();
+            let (Some(action), Some(mode)) = (entry.key_number(2), parts.get(3).copied()) else {
+                continue;
+            };
+            let v = entry.ints();
+            if v.is_empty() {
+                continue;
+            }
+            let frame = ButtonActionFrame {
+                pattern: v.first().copied().unwrap_or(0),
+                dx: v.get(2).copied().unwrap_or(0),
+                dy: v.get(3).copied().unwrap_or(0),
+                alpha: v.get(4).copied().unwrap_or(255).clamp(0, 255),
+            };
+            let set = btn_actions.entry(action).or_default();
+            match mode {
+                "NORMAL" => set.normal = Some(frame),
+                "HIT" => set.hit = Some(frame),
+                "PUSH" => set.push = Some(frame),
+                "RPUSH" => set.rpush = Some(frame),
+                "STATE1" => set.state1 = Some(frame),
+                "STATE2" => set.state2 = Some(frame),
+                _ => {}
+            }
+        }
         let mut dcs = vec![None; DC_COUNT];
         dcs[0] = Some(Rc::new(Surface::new(width, height)));
         dcs[1] = Some(Rc::new(Surface::new(width, height)));
@@ -297,6 +328,7 @@ impl Graphics {
             bg: vec![None; OBJECT_COUNT],
             images: HashMap::new(),
             colours,
+            btn_actions,
             object_settings,
             default_object_settings,
             draw_mode: DrawMode::Auto,
@@ -707,6 +739,7 @@ impl Graphics {
         let mut ctx = RenderContext {
             fonts: &mut self.fonts,
             colours: &self.colours,
+            btn_actions: &self.btn_actions,
             now,
             screen,
         };
@@ -785,6 +818,8 @@ impl Graphics {
         self.haikei_queue.clear();
         self.haikei_ready.clear();
         self.flash = None;
+        self.draw_mode = DrawMode::Auto;
+        self.refresh_requested = true;
         self.dirty = true;
     }
 
@@ -900,6 +935,7 @@ impl Graphics {
             }
         }
         self.transition_frame = None;
+        self.refresh_requested = true;
         self.dirty = true;
         self.take_savepoint();
         Ok(())
@@ -999,6 +1035,16 @@ mod haikei_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_restores_auto_draw_mode_and_requests_refresh() {
+        let mut gfx = Graphics::new(&Gameexe::default(), FontSet::empty());
+        gfx.draw_mode = DrawMode::Manual;
+        gfx.refresh_requested = false;
+        gfx.reset();
+        assert_eq!(gfx.draw_mode, DrawMode::Auto);
+        assert!(gfx.refresh_requested);
+    }
 
     #[test]
     fn pixel_compression_round_trips() {

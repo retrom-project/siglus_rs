@@ -155,6 +155,7 @@ pub struct Settings {
     pub low_priority: bool,
     pub confirm_save_load: bool,
     pub reduce_distortion: bool,
+    pub skip_unread: bool,
     pub sound_quality: i32,
     /// Per-character voice switches (`SetUseKoe`), keyed by character id.
     pub use_koe: std::collections::BTreeMap<i32, bool>,
@@ -211,6 +212,7 @@ impl Settings {
             low_priority: false,
             confirm_save_load: true,
             reduce_distortion: false,
+            skip_unread: false,
             sound_quality: 5,
             use_koe: Default::default(),
             waku_all: 0,

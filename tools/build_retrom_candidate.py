@@ -82,14 +82,14 @@ def main():
     environment = dict(os.environ, SIGLUS_DEFAULT_FONT_PATH=str(font), RUSTFLAGS="-A static_mut_refs",
                        CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
     run("cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
-        "-p", "siglus_scene_vm", "--lib", "-j", os.environ.get("SIGLUS_BUILD_JOBS", "6"), env=environment)
+        "-p", "game_launcher", "--lib", "-j", os.environ.get("SIGLUS_BUILD_JOBS", "6"), env=environment)
     with tempfile.TemporaryDirectory(prefix="retrom-stage-", dir=ROOT / "dist") as temporary:
         staging = Path(temporary)
         target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target")))
-        run(bindgen, str(target_dir / "wasm32-unknown-unknown/release/siglus_scene_vm.wasm"),
-            "--target", "web", "--out-dir", str(staging / "retrom/pkg"))
+        run(bindgen, str(target_dir / "wasm32-unknown-unknown/release/game_launcher.wasm"),
+            "--target", "web", "--out-name", "siglus_scene_vm", "--out-dir", str(staging / "retrom/pkg"))
         glue = staging / "retrom/pkg/siglus_scene_vm.js"
-        glue.write_text(enable_jspi(glue.read_text()))
+        glue.write_text(enable_jspi(glue.read_text(), require_framebuffer=True))
         for name in ("bridge.mjs", "project.mjs"):
             shutil.copyfile(ROOT / "platform/retrom" / name, staging / "retrom" / name)
         (staging / "wasm").mkdir()

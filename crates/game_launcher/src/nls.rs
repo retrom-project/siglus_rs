@@ -62,7 +62,7 @@ impl Nls {
     /// Encodings an engine understands, default first.
     pub fn options(engine: EngineKind) -> &'static [Nls] {
         match engine {
-            EngineKind::Avg32 => &[Self::Sjis, Self::Gbk, Self::Big5, Self::Utf8],
+            EngineKind::Avg32 => &[Self::Sjis, Self::Gbk, Self::Big5, Self::Utf8, Self::Auto],
             EngineKind::RealLive => &[
                 Self::Sjis,
                 Self::Gbk,

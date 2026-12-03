@@ -161,10 +161,14 @@ fn read_file(path: &Path) -> Vec<u8> {
     game_fs::read(path).unwrap_or_default()
 }
 
-/// Reads the global header (global flags and names).
+/// Reads the global header (global flags and names) using a bounded range read.
 pub fn load_global(path: &Path, version: i32, banner: &[u8]) -> Option<GlobalData> {
-    let bytes = read_file(path);
     let header = Layout::global_header(version);
+    let total = game_fs::file_len(path).ok()?;
+    if total < header as u64 {
+        return None;
+    }
+    let bytes = game_fs::read_range(path, 0, header).ok()?;
     if bytes.len() < header || !bytes.starts_with(banner) {
         return None;
     }
@@ -257,23 +261,36 @@ fn summary(slot: &[u8], layout: Layout) -> SlotSummary {
     }
 }
 
-/// Date/title of every slot.
+/// Date/title of every slot, reading only each slot's small summary prefix.
 pub fn list_slots(path: &Path, version: i32, count: usize) -> Vec<SlotSummary> {
-    let bytes = read_file(path);
     let layout = Layout::for_version(version);
+    let Ok(total) = game_fs::file_len(path) else {
+        return vec![SlotSummary::default(); count];
+    };
+    let summary_len = (layout.pad + 0x14 + 64).min(layout.size);
     (0..count)
         .map(|slot| {
-            slot_bytes(&bytes, layout, slot)
-                .map_or_else(SlotSummary::default, |slot| summary(slot, layout))
+            let start = (layout.header + layout.size * slot) as u64;
+            if start.saturating_add(layout.size as u64) > total {
+                return SlotSummary::default();
+            }
+            game_fs::read_range(path, start, summary_len)
+                .ok()
+                .map_or_else(SlotSummary::default, |prefix| summary(&prefix, layout))
         })
         .collect()
 }
 
-/// Reads one save slot.
+/// Reads one save slot using a bounded range read.
 pub fn load_slot(path: &Path, version: i32, slot: usize) -> Option<SlotData> {
-    let bytes = read_file(path);
     let layout = Layout::for_version(version);
-    let data = slot_bytes(&bytes, layout, slot)?;
+    let total = game_fs::file_len(path).ok()?;
+    let start = (layout.header + layout.size * slot) as u64;
+    if start.saturating_add(layout.size as u64) > total {
+        return None;
+    }
+    let bytes = game_fs::read_range(path, start, layout.size).ok()?;
+    let data = bytes.as_slice();
     let summary = summary(data, layout);
     if !summary.valid {
         return None;
@@ -462,6 +479,42 @@ mod tests {
             assert!(!list_slots(&path, version, 3)[0].valid);
             game_fs::remove_file(&path).unwrap();
         }
+        let _ = game_fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn supports_32_slots_and_distinguishes_virgin_from_saved() {
+        let directory = std::env::temp_dir().join(format!("avg32-save32-{}", std::process::id()));
+        let path = directory.join("SAVE.SAV");
+        let layout = Layout::for_version(1714);
+        let mut virgin = vec![0u8; layout.header + layout.size * 32];
+        virgin[..6].copy_from_slice(b"banner");
+        write(&path, &virgin).unwrap();
+
+        let empty_slots = list_slots(&path, 1714, 32);
+        assert_eq!(empty_slots.len(), 32);
+        assert!(empty_slots.iter().all(|slot| !slot.valid));
+
+        let flags = Flags::default();
+        let mut data = SlotData {
+            seen: 12,
+            position: 0x200,
+            ..SlotData::default()
+        };
+        data.summary = SlotSummary {
+            valid: true,
+            month: 7,
+            day: 17,
+            hour: 15,
+            minute: 45,
+            title: b"slot31".to_vec(),
+        };
+        save_slot(&path, 1714, b"banner", 31, &flags, &data).unwrap();
+        let updated = list_slots(&path, 1714, 32);
+        assert!(!updated[0].valid);
+        assert!(updated[31].valid);
+        assert_eq!(updated[31].title, b"slot31");
+        assert_eq!(load_slot(&path, 1714, 31).unwrap().seen, 12);
         let _ = game_fs::remove_dir_all(directory);
     }
 }

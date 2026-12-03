@@ -660,9 +660,12 @@ impl System {
         self.sound.koe_play(&self.game.ini, version, id);
     }
 
-    /// Mouse-wheel input: up opens/scrolls back the backlog, down scrolls
-    /// forward and finally closes it.
+    /// Mouse-wheel input: scrolls an open menu, or opens/scrolls the backlog.
     pub fn wheel(&mut self, up: bool) {
+        if self.menu.is_some() {
+            crate::menu::menu_wheel(self, up);
+            return;
+        }
         match (self.backlog_view, up) {
             (None, true) => self.open_backlog(),
             (Some(page), true) => self.backlog_view = Some(page.saturating_sub(1)),
@@ -1456,6 +1459,17 @@ impl System {
         self.slots.len()
     }
 
+    pub fn save_file_name(&self) -> String {
+        self.save_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "SAVE.INI".to_owned())
+    }
+
+    pub fn has_save_progress(&self) -> bool {
+        self.slots.iter().any(|slot| slot.valid)
+    }
+
     pub fn load_global_flags(&mut self) {
         if !self.persist {
             return;
@@ -1646,38 +1660,60 @@ impl System {
     /// The frame to show: the presented screen, shifted while shaking, with
     /// system overlays (menus, name entry) on top.
     pub fn frame_rgba(&mut self) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        self.render_rgba_into(&mut rgba);
+        rgba
+    }
+
+    /// Writes the presented 640x480 RGBA8 frame into `rgba`, reusing its allocation.
+    pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
         let width = AVG32_WIDTH as usize;
         let height = AVG32_HEIGHT as usize;
+        let needed = width * height * 4;
+        if rgba.len() != needed {
+            rgba.resize(needed, 0);
+        }
         let screen = self.gfx.screen();
-        let mut rgba = vec![0u8; width * height * 4];
         let (ox, oy) = self.shake.offset.unwrap_or((0, 0));
-        for y in 0..height {
-            let sy = y as i32 - oy;
-            if !(0..height as i32).contains(&sy) {
-                continue;
+        if ox == 0 && oy == 0 {
+            for (src, dst) in screen.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
             }
-            for x in 0..width {
-                let sx = x as i32 - ox;
-                if !(0..width as i32).contains(&sx) {
+        } else {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel[0] = 0;
+                pixel[1] = 0;
+                pixel[2] = 0;
+                pixel[3] = 255;
+            }
+            for y in 0..height {
+                let sy = y as i32 - oy;
+                if !(0..height as i32).contains(&sy) {
                     continue;
                 }
-                let s = (sy as usize * width + sx as usize) * 3;
-                let d = (y * width + x) * 4;
-                rgba[d..d + 3].copy_from_slice(&screen[s..s + 3]);
-                rgba[d + 3] = 255;
+                for x in 0..width {
+                    let sx = x as i32 - ox;
+                    if !(0..width as i32).contains(&sx) {
+                        continue;
+                    }
+                    let s = (sy as usize * width + sx as usize) * 3;
+                    let d = (y * width + x) * 4;
+                    rgba[d] = screen[s];
+                    rgba[d + 1] = screen[s + 1];
+                    rgba[d + 2] = screen[s + 2];
+                }
             }
         }
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
-        crate::menu::draw_overlays(self, &mut rgba);
+        crate::menu::draw_overlays(self, rgba);
         if let Some(cursor) = &self.cursor {
             if self.mouse.visible && self.mouse.x >= 0 && self.mouse.y >= 0 {
                 let frame = (self.now() / 150) as usize;
-                cursor.draw(&mut rgba, self.mouse.x, self.mouse.y, frame);
+                cursor.draw(rgba, self.mouse.x, self.mouse.y, frame);
             }
         }
-        rgba
     }
 
     /// Back to a clean presentation state (return to menu,

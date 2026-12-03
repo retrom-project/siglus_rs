@@ -89,6 +89,7 @@ fn options(nls: Nls) -> EngineOptions {
         virtual_clock: true,
         persist: false,
         nls,
+        auto_nls: false,
     }
 }
 

@@ -16,8 +16,13 @@ pub struct RealLiveGame {
 
 impl RealLiveGame {
     pub fn open(root: &Path, nls: Nls) -> Result<Self> {
+        Self::open_with_clock(root, nls, false)
+    }
+
+    pub fn open_with_clock(root: &Path, nls: Nls, virtual_clock: bool) -> Result<Self> {
         let mut options = EngineOptions::new(root);
         options.nls = nls.to_reallive();
+        options.virtual_clock = virtual_clock;
         let engine = Engine::open(options)?;
         let size = (
             engine.machine.sys.gfx.width.max(1) as u32,
@@ -71,9 +76,11 @@ impl FramebufferGame for RealLiveGame {
             self.shutdown();
             return false;
         }
-        let surface = self.engine.render();
-        self.size = (surface.width.max(1) as u32, surface.height.max(1) as u32);
-        self.frame = surface.rgba;
+        self.engine.render_rgba_into(&mut self.frame);
+        self.size = (
+            self.engine.machine.sys.gfx.width.max(1) as u32,
+            self.engine.machine.sys.gfx.height.max(1) as u32,
+        );
         true
     }
 
@@ -131,9 +138,31 @@ impl FramebufferGame for RealLiveGame {
         }
     }
 
+    fn persist(&mut self) {
+        self.engine.persist();
+    }
+
+    fn set_host_volume(&mut self, volume: f64) {
+        self.engine.set_host_volume(volume);
+    }
+
+    fn set_host_paused(&mut self, paused: bool) {
+        self.engine.set_host_paused(paused);
+    }
+
+    fn has_save_progress(&self) -> bool {
+        self.engine.has_save_progress()
+    }
+
+    fn stop_without_saving(&mut self) {
+        self.engine.machine.sys.sound.stop_all();
+        self.ended = true;
+    }
+
     fn shutdown(&mut self) {
         if !self.ended {
             reallive::save::save_global(&self.engine.machine).ok();
+            self.engine.machine.sys.sound.stop_all();
         }
         self.ended = true;
     }

@@ -22,10 +22,10 @@ function transaction(db, mode, action) {
 export class SiglusSaveStore {
   // Provider hosts own durable checkpoints and user isolation. A fresh runtime
   // must receive only its authorized restore, never another user's local files.
-  static transient(scope, base, onError = console.error) {
-    return new SiglusSaveStore(scope, null, base, onError);
+  static transient(scope, base, onError = console.error, config = {}) {
+    return new SiglusSaveStore(scope, null, base, onError, config);
   }
-  static async open(scope, base, onError = console.error) {
+  static async open(scope, base, onError = console.error, config = {}) {
     if (!scope) throw new Error("A stable game identity is required for saves");
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("siglus-saves", 1);
@@ -34,18 +34,20 @@ export class SiglusSaveStore {
       request.onerror = () => reject(request.error);
       request.onblocked = () => reject(new Error("Save database is blocked by another page"));
     });
-    const store = new SiglusSaveStore(scope, db, base, onError);
+    const store = new SiglusSaveStore(scope, db, base, onError, config);
     const range = IDBKeyRange.bound([scope, ""], [scope, "\uffff"]);
     const rows = await transaction(db, "readonly", table => table.getAll(range));
     for (const row of rows) store.files.set(row.path, row.bytes);
     return store;
   }
 
-  constructor(scope, db, base, onError) {
+  constructor(scope, db, base, onError, config = {}) {
     this.scope = scope;
     this.db = db;
     this.base = base;
     this.onError = onError;
+    this.format = config.format ?? "siglus-save-files";
+    this.baseSaveDirs = config.baseSaveDirs ?? ["savedata"];
     this.files = new Map(); // null hides a removed base file, including after reload
     this.directories = new Set();
     this.pending = Promise.resolve();
@@ -158,8 +160,8 @@ export class SiglusSaveStore {
         } else await visit(path);
       }
     };
-    await visit("savedata");
-    return {format: "siglus-save-files", version: 1, scope: this.scope,
+    for (const directory of this.baseSaveDirs) await visit(directory);
+    return {format: this.format, version: 1, scope: this.scope,
       files: [...snapshotFiles].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([path, bytes]) => {
         if (bytes === null) return {path, data: null};
         let binary = "";
@@ -172,7 +174,7 @@ export class SiglusSaveStore {
   // live data. Import is only allowed before the engine starts (enforced by host).
   async import(snapshot) {
     await this.flush();
-    if (snapshot.format !== "siglus-save-files" || snapshot.version !== 1 || snapshot.scope !== this.scope || !Array.isArray(snapshot.files)) {
+    if (snapshot.format !== this.format || snapshot.version !== 1 || snapshot.scope !== this.scope || !Array.isArray(snapshot.files)) {
       throw new Error("Save archive belongs to another game or has an invalid format");
     }
     const replacement = new Map();

@@ -546,7 +546,7 @@ impl Ini {
             } else {
                 0
             };
-            self.save_file_count = if (1..=30).contains(&count) { count } else { 30 };
+            self.save_file_count = if (1..=32).contains(&count) { count } else { 30 };
         } else if is("#NVL_SYSTEM") {
             line.search(b'=');
             self.novel_mode = line.number();

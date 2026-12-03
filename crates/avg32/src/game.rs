@@ -33,6 +33,10 @@ pub fn decode_text(bytes: &[u8]) -> String {
 
 impl Avg32Game {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_auto_nls(root, false)
+    }
+
+    pub fn open_with_auto_nls(root: impl AsRef<Path>, auto_nls: bool) -> Result<Self> {
         let layout = detect_game_root(root)?;
         if layout.kind != EngineKind::Avg32 {
             bail!(
@@ -45,10 +49,12 @@ impl Avg32Game {
             .gameexe_ini
             .as_ref()
             .expect("AVG32 layout has Gameexe.ini");
-        let gameexe = decode_text(
-            &game_fs::read(gameexe_path)
-                .with_context(|| format!("failed to read {}", gameexe_path.display()))?,
-        );
+        let gameexe_bytes = game_fs::read(gameexe_path)
+            .with_context(|| format!("failed to read {}", gameexe_path.display()))?;
+        if auto_nls {
+            crate::nls::set(crate::nls::detect_from_ini(&gameexe_bytes));
+        }
+        let gameexe = decode_text(&gameexe_bytes);
         let setup = find_case_insensitive(&layout.root, Path::new("SETUP.INI"))
             .and_then(|path| game_fs::read(path).ok())
             .map(|bytes| decode_text(&bytes));

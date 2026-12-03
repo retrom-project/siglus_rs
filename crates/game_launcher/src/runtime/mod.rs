@@ -89,12 +89,53 @@ pub trait FramebufferGame {
         true
     }
     fn title(&self) -> String;
+    /// Persists global save metadata if save progress exists.
+    fn persist(&mut self) {}
+    /// Applies host master volume (`0.0..=1.0`).
+    fn set_host_volume(&mut self, _volume: f64) {}
+    /// Pauses or resumes audio handles with host pause.
+    fn set_host_paused(&mut self, _paused: bool) {}
+    /// Whether the game currently has at least one valid user save slot.
+    fn has_save_progress(&self) -> bool {
+        false
+    }
+    /// Optional primary save filename (for single-file engines like AVG32).
+    fn save_file_hint(&self) -> Option<String> {
+        None
+    }
+    /// Stops audio and tears down without rewriting untouched save files.
+    fn stop_without_saving(&mut self) {
+        self.shutdown();
+    }
     /// Saves persistent data and stops audio.
     fn shutdown(&mut self);
 }
 
+/// Ensures the compile-time embedded CJK font is registered zero-copy for
+/// browser/software engines without system font access.
+pub fn ensure_embedded_font_registered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let bytes = siglus_scene_vm::text_render::embedded_default_font_bytes();
+        if !bytes.is_empty() {
+            game_fs::add_static_host_font(bytes);
+        }
+    });
+}
+
 /// Opens a game with the runtime of its engine.
 pub fn open(root: &Path, engine: EngineKind, nls: Option<Nls>) -> Result<Box<dyn FramebufferGame>> {
+    open_with_clock(root, engine, nls, false)
+}
+
+/// Opens a game with an optional host-driven virtual clock (used by browser
+/// hosts so pausing cleanly freezes all engine timers, effects, and movies).
+pub fn open_with_clock(
+    root: &Path,
+    engine: EngineKind,
+    nls: Option<Nls>,
+    virtual_clock: bool,
+) -> Result<Box<dyn FramebufferGame>> {
     let engine = if engine == EngineKind::Unknown {
         engine_detect::detect(root)?
     } else {
@@ -105,8 +146,16 @@ pub fn open(root: &Path, engine: EngineKind, nls: Option<Nls>) -> Result<Box<dyn
     }
     let nls = Nls::for_engine(engine, nls);
     Ok(match engine {
-        EngineKind::Avg32 => Box::new(avg32_game::Avg32Game::open(root, nls)?),
-        EngineKind::RealLive => Box::new(reallive_game::RealLiveGame::open(root, nls)?),
+        EngineKind::Avg32 => Box::new(avg32_game::Avg32Game::open_with_clock(
+            root,
+            nls,
+            virtual_clock,
+        )?),
+        EngineKind::RealLive => Box::new(reallive_game::RealLiveGame::open_with_clock(
+            root,
+            nls,
+            virtual_clock,
+        )?),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         EngineKind::Uk2 => Box::new(uk2_game::Uk2FramebufferGame::open(root, nls)?),
         EngineKind::Siglus => {

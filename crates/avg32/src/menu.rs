@@ -61,12 +61,14 @@ pub struct MenuState {
     pub title: String,
     pub items: Vec<MenuItem>,
     pub selected: usize,
+    pub scroll: usize,
     parents: Vec<MenuKind>,
 }
 
 const PANEL_WIDTH: i32 = 360;
 const ROW: i32 = 22;
 const TEXT: u32 = 16;
+const MAX_VISIBLE: usize = 16;
 
 fn item(label: impl Into<String>, action: MenuAction, enabled: bool) -> MenuItem {
     MenuItem {
@@ -315,13 +317,16 @@ impl MenuState {
             ),
         };
         let selected = items.iter().position(|item| item.enabled).unwrap_or(0);
-        Self {
+        let mut menu = Self {
             kind,
             title,
             items,
             selected,
+            scroll: 0,
             parents: Vec::new(),
-        }
+        };
+        menu.ensure_visible();
+        menu
     }
 
     pub fn context(sys: &System) -> Self {
@@ -332,8 +337,38 @@ impl MenuState {
         Self::build(sys, MenuKind::LoadPicker)
     }
 
+    fn visible_count(&self) -> usize {
+        self.items.len().min(MAX_VISIBLE)
+    }
+
+    fn ensure_visible(&mut self) {
+        let visible = self.visible_count();
+        if visible == 0 {
+            self.scroll = 0;
+            return;
+        }
+        let max_scroll = self.items.len().saturating_sub(visible);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let visible = self.visible_count();
+        let max_scroll = self.items.len().saturating_sub(visible);
+        if delta < 0 {
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll = (self.scroll + delta as usize).min(max_scroll);
+        }
+    }
+
     fn geometry(&self) -> (i32, i32, i32) {
-        let height = (self.items.len() as i32 + 1) * ROW + 12;
+        let visible = self.visible_count() as i32;
+        let height = (visible + 1) * ROW + 12;
         let left = (640 - PANEL_WIDTH) / 2;
         let top = ((480 - height) / 2).max(4);
         (left, top, height)
@@ -345,9 +380,11 @@ impl MenuState {
             return None;
         }
         let row = (y - top - ROW - 6).div_euclid(ROW);
-        (0..self.items.len() as i32)
+        let visible = self.visible_count() as i32;
+        (0..visible)
             .contains(&row)
-            .then_some(row as usize)
+            .then(|| self.scroll + row as usize)
+            .filter(|&index| index < self.items.len())
     }
 }
 
@@ -480,6 +517,7 @@ pub fn menu_key(sys: &mut System, key: Key) {
                 let index = (menu.selected + count - step) % count;
                 if menu.items[index].enabled {
                     menu.selected = index;
+                    menu.ensure_visible();
                     break;
                 }
             }
@@ -489,9 +527,25 @@ pub fn menu_key(sys: &mut System, key: Key) {
                 let index = (menu.selected + step) % count;
                 if menu.items[index].enabled {
                     menu.selected = index;
+                    menu.ensure_visible();
                     break;
                 }
             }
+        }
+        Key::PageUp => {
+            let target = menu.selected.saturating_sub(MAX_VISIBLE / 2);
+            menu.selected = (0..=target)
+                .rev()
+                .find(|&index| menu.items[index].enabled)
+                .unwrap_or(menu.selected);
+            menu.ensure_visible();
+        }
+        Key::PageDown => {
+            let target = (menu.selected + MAX_VISIBLE / 2).min(count.saturating_sub(1));
+            menu.selected = (target..count)
+                .find(|&index| menu.items[index].enabled)
+                .unwrap_or(menu.selected);
+            menu.ensure_visible();
         }
         Key::Enter | Key::Space => {
             let selected = menu.selected;
@@ -499,6 +553,12 @@ pub fn menu_key(sys: &mut System, key: Key) {
         }
         Key::Escape | Key::Backspace => back(sys),
         _ => {}
+    }
+}
+
+pub fn menu_wheel(sys: &mut System, up: bool) {
+    if let Some(menu) = sys.menu.as_mut() {
+        menu.scroll_by(if up { -3 } else { 3 });
     }
 }
 
@@ -781,16 +841,30 @@ pub fn draw_overlays(sys: &mut System, rgba: &mut [u8]) {
             [48, 64, 112],
             255,
         );
+        let visible = menu.visible_count();
+        let start = menu.scroll.min(menu.items.len().saturating_sub(visible));
+        let title_label = if menu.items.len() > visible {
+            format!(
+                "{} ({}-{}/{})",
+                menu.title,
+                start + 1,
+                start + visible,
+                menu.items.len()
+            )
+        } else {
+            menu.title.clone()
+        };
         text(
             sys,
             rgba,
             left + 10,
             top + ROW - 4,
-            &menu.title,
+            &title_label,
             [255, 255, 255],
         );
-        for (index, item) in menu.items.iter().enumerate() {
-            let row_top = top + ROW + 6 + index as i32 * ROW;
+        for (slot, index) in (start..start + visible).enumerate() {
+            let item = &menu.items[index];
+            let row_top = top + ROW + 6 + slot as i32 * ROW;
             if index == menu.selected {
                 fill(
                     rgba,
