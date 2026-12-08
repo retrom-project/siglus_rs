@@ -2177,6 +2177,24 @@ pub fn dispatch_global_form(
         return Ok(true);
     }
 
+    // def_element_Siglus.h defines iApp-only placeholder global commands
+    // (__IAPP_DUMMY / __IAPP_DUMMY2 returning INT, and __IAPP_DUMMY_STR /
+    // __IAPP_DUMMY2_STR returning STR). Desktop SiglusEngine logs and
+    // continues non-fatally; preserve their declared return contract so
+    // scene bytecode compiled with iApp placeholders keeps running cleanly.
+    if form_id == constants::elm_value::GLOBAL___IAPP_DUMMY as u32
+        || form_id == constants::elm_value::GLOBAL___IAPP_DUMMY2 as u32
+    {
+        ctx.stack.push(Value::Int(0));
+        return Ok(true);
+    }
+    if form_id == constants::elm_value::GLOBAL___IAPP_DUMMY_STR as u32
+        || form_id == constants::elm_value::GLOBAL___IAPP_DUMMY2_STR as u32
+    {
+        ctx.stack.push(Value::Str(String::new()));
+        return Ok(true);
+    }
+
     if form_id == constants::elm_value::GLOBAL_OWARI as u32 {
         use crate::runtime::globals::{SyscomPendingProc, SyscomPendingProcKind};
 

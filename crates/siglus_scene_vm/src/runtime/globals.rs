@@ -6153,9 +6153,10 @@ pub struct MwndMessagePageState {
     pub msgbtn: Option<(i64, i64, i64, i64)>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MwndSelectionChoice {
     pub text: String,
+    /// Original TNM_SEL_ITEM_TYPE_*: 0 = OFF (hidden), 1 = ON (selectable), 2 = READ (shown, disabled).
     pub kind: i64,
     pub color: i64,
     /// Original C_elm_mwnd_select_item placement and measured extent.
@@ -6163,6 +6164,19 @@ pub struct MwndSelectionChoice {
     pub size: (i64, i64),
     /// Original per-character records retained for save/load round trips.
     pub glyphs: Vec<MwndGlyphState>,
+}
+
+impl Default for MwndSelectionChoice {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            kind: 1,
+            color: -1,
+            pos: (0, 0),
+            size: (0, 0),
+            glyphs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -6173,7 +6187,7 @@ pub struct MwndSelectionState {
     pub cursor: usize,
     pub cancel_enable: bool,
     pub close_mwnd: bool,
-    /// Conservative runtime result: selected entry index (1-based), 0 for none, -1 for cancel.
+    /// Selected entry index (0-based), or -1 on cancel.
     pub result: i64,
 }
 

@@ -94,6 +94,12 @@ pub struct Select {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiMessage {
+    pub windows: Vec<Expr>,
+    pub options: Vec<SelectOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandKind {
     Plain,
     Goto {
@@ -116,6 +122,7 @@ pub enum CommandKind {
         target: usize,
     },
     Select(Select),
+    MultiMessage(MultiMessage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +274,7 @@ enum Flow {
     GotoCase,
     GosubWith,
     Select,
+    MultiMessage,
 }
 
 /// Commands with a non-standard encoding (modtype 0). Modules 5 and 6 are
@@ -280,6 +288,7 @@ fn flow_kind(module: u8, opcode: u16) -> Option<Flow> {
         (1 | 5 | 6, 4 | 9) => Flow::GotoCase,
         (1 | 6, 16) => Flow::GosubWith,
         (2, 0..=3 | 16) => Flow::Select,
+        (3, 112) => Flow::MultiMessage,
         _ => return None,
     })
 }
@@ -487,6 +496,14 @@ impl Reader<'_> {
                 params: Vec::new(),
                 kind: CommandKind::Select(select),
             }
+        } else if flow == Some(Flow::MultiMessage) {
+            let multi = self.multi_message()?;
+            Command {
+                op,
+                argc,
+                params: Vec::new(),
+                kind: CommandKind::MultiMessage(multi),
+            }
         } else {
             let params = self.params()?;
             Command {
@@ -554,6 +571,63 @@ impl Reader<'_> {
         Ok(params)
     }
 
+    fn select_option(&mut self, require_line: bool) -> Result<SelectOption> {
+        while self.at(0) == b',' {
+            self.pos += 1;
+        }
+        let mut conditions = Vec::new();
+        if self.at(0) == b'(' {
+            self.pos += 1;
+            while self.at(0) != b')' {
+                if self.pos >= self.data.len() {
+                    bail!("reallive: unterminated select condition");
+                }
+                let condition = if self.at(0) == b'(' {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                let effect = self.at(0);
+                self.pos += 1;
+                let takes_argument = effect != b'2' && effect != b'3';
+                let argument =
+                    if takes_argument && self.at(0) != b')' && !self.at(0).is_ascii_digit() {
+                        Some(self.expression()?)
+                    } else {
+                        None
+                    };
+                conditions.push(SelectCondition {
+                    condition,
+                    effect,
+                    argument,
+                });
+            }
+            self.pos += 1;
+        }
+        let parser = self.parser();
+        let length = parser.string_len()?;
+        let raw = &self.data[self.pos..self.pos + length];
+        let text = if raw.is_empty() {
+            Expr::Str(Vec::new())
+        } else {
+            Parser::new(raw, self.nls).data()?
+        };
+        self.pos += length;
+        let line = if self.at(0) == b'\n' {
+            self.pos += 1;
+            self.read_i16()?
+        } else if require_line {
+            bail!("reallive: expected a line marker after a select option");
+        } else {
+            0
+        };
+        Ok(SelectOption {
+            conditions,
+            text,
+            line,
+        })
+    }
+
     fn select(&mut self, argc: u16) -> Result<Select> {
         let window = if self.at(0) == b'(' {
             self.pos += 1;
@@ -569,63 +643,73 @@ impl Reader<'_> {
         }
         let mut options = Vec::with_capacity(usize::from(argc));
         for _ in 0..argc {
-            while self.at(0) == b',' {
-                self.pos += 1;
-            }
-            let mut conditions = Vec::new();
-            if self.at(0) == b'(' {
-                self.pos += 1;
-                while self.at(0) != b')' {
-                    if self.pos >= self.data.len() {
-                        bail!("reallive: unterminated select condition");
-                    }
-                    let condition = if self.at(0) == b'(' {
-                        Some(self.expression()?)
-                    } else {
-                        None
-                    };
-                    let effect = self.at(0);
-                    self.pos += 1;
-                    let takes_argument = effect != b'2' && effect != b'3';
-                    let argument =
-                        if takes_argument && self.at(0) != b')' && !self.at(0).is_ascii_digit() {
-                            Some(self.expression()?)
-                        } else {
-                            None
-                        };
-                    conditions.push(SelectCondition {
-                        condition,
-                        effect,
-                        argument,
-                    });
-                }
-                self.pos += 1;
-            }
-            let parser = self.parser();
-            let length = parser.string_len()?;
-            let raw = &self.data[self.pos..self.pos + length];
-            let text = if raw.is_empty() {
-                Expr::Str(Vec::new())
-            } else {
-                Parser::new(raw, self.nls).data()?
-            };
-            self.pos += length;
-            if self.at(0) != b'\n' {
-                bail!("reallive: expected a line marker after a select option");
-            }
-            self.pos += 1;
-            let line = self.read_i16()?;
-            options.push(SelectOption {
-                conditions,
-                text,
-                line,
-            });
+            options.push(self.select_option(true)?);
         }
         while self.at(0) == b'\n' {
             self.pos += 3;
         }
         self.expect(b'}')?;
         Ok(Select { window, options })
+    }
+
+    /// `op<0:003:00112>` (`MULTI_MESSAGE`): optional `(window, ...)` list
+    /// followed by a `{ ... }` option block using the same encoding as `select`.
+    fn multi_message(&mut self) -> Result<MultiMessage> {
+        let mut windows = Vec::new();
+        if self.at(0) == b'(' {
+            self.pos += 1;
+            loop {
+                match self.at(0) {
+                    b',' | b' ' => {
+                        self.pos += 1;
+                        continue;
+                    }
+                    b'\n' => {
+                        self.pos += 3;
+                        continue;
+                    }
+                    b')' => break,
+                    _ => {}
+                }
+                if self.pos >= self.data.len() {
+                    bail!("reallive: unterminated MULTI_MESSAGE window list");
+                }
+                windows.push(self.expression()?);
+            }
+            self.pos += 1;
+        }
+        self.expect(b'{')?;
+        while self.at(0) == b'\n' {
+            self.pos += 3;
+        }
+        let mut options = Vec::new();
+        while self.at(0) != b'}' {
+            match self.at(0) {
+                b',' => {
+                    self.pos += 1;
+                    continue;
+                }
+                b'\n' => {
+                    self.pos += 3;
+                    continue;
+                }
+                _ => {}
+            }
+            if self.pos >= self.data.len() {
+                bail!("reallive: unterminated MULTI_MESSAGE block");
+            }
+            let start_pos = self.pos;
+            options.push(self.select_option(false)?);
+            if self.pos == start_pos {
+                bail!(
+                    "reallive: unexpected byte 0x{:02x} inside MULTI_MESSAGE at 0x{:x}",
+                    self.at(0),
+                    self.pos
+                );
+            }
+        }
+        self.expect(b'}')?;
+        Ok(MultiMessage { windows, options })
     }
 }
 
@@ -736,5 +820,83 @@ mod tests {
                 pieces: vec![Expr::Int(2)]
             }
         );
+    }
+
+    #[test]
+    fn decodes_multi_message_without_window_list_and_without_leaked_braces() {
+        let mut code = asm::command(Opcode::new(0, 3, 112, 0), 2, &[]);
+        code.push(b'{');
+        code.extend(asm::line(10));
+        code.extend(quoted(b"First"));
+        code.extend(asm::line(11));
+        code.extend(quoted(b"Second"));
+        code.extend(asm::line(12));
+        code.push(b'}');
+
+        let script = Script::parse(&code, &[], Nls::Sjis).unwrap();
+        assert_eq!(script.elements.len(), 1);
+        let Element::Command(command) = &script.elements[0] else {
+            panic!("{:?}", script.elements);
+        };
+        let CommandKind::MultiMessage(multi) = &command.kind else {
+            panic!("{:?}", command.kind);
+        };
+        assert!(multi.windows.is_empty());
+        assert_eq!(multi.options.len(), 2);
+        assert_eq!(multi.options[0].text, Expr::Str(b"First".to_vec()));
+        assert_eq!(multi.options[0].line, 11);
+        assert_eq!(multi.options[1].text, Expr::Str(b"Second".to_vec()));
+        assert_eq!(multi.options[1].line, 12);
+    }
+
+    #[test]
+    fn decodes_multi_message_with_window_list_and_conditions() {
+        let mut code = asm::command(Opcode::new(0, 3, 112, 0), 2, &[]);
+        code.push(b'(');
+        code.extend(int(0));
+        code.push(b',');
+        code.extend(int(1));
+        code.push(b')');
+        code.push(b'{');
+        code.extend(asm::line(1));
+        // Condition: ((1)2) = HIDE when true.
+        code.push(b'(');
+        code.push(b'(');
+        code.extend(int(1));
+        code.push(b')');
+        code.push(select_effect::HIDE);
+        code.push(b')');
+        code.extend(quoted(b"Hidden"));
+        code.extend(asm::line(2));
+        // Condition: ((1)0 3) = COLOUR(3) when true.
+        code.push(b'(');
+        code.push(b'(');
+        code.extend(int(1));
+        code.push(b')');
+        code.push(select_effect::COLOUR);
+        code.extend(int(3));
+        code.push(b')');
+        code.extend(quoted(b"Win0"));
+        code.extend(asm::line(3));
+        code.extend(quoted(b"Win1"));
+        code.extend(asm::line(4));
+        code.push(b'}');
+
+        let script = Script::parse(&code, &[], Nls::Sjis).unwrap();
+        assert_eq!(script.elements.len(), 1);
+        let Element::Command(command) = &script.elements[0] else {
+            panic!("{:?}", script.elements);
+        };
+        let CommandKind::MultiMessage(multi) = &command.kind else {
+            panic!("{:?}", command.kind);
+        };
+        assert_eq!(multi.windows, vec![Expr::Int(0), Expr::Int(1)]);
+        assert_eq!(multi.options.len(), 3);
+        assert_eq!(multi.options[0].conditions.len(), 1);
+        assert_eq!(multi.options[0].conditions[0].effect, select_effect::HIDE);
+        assert_eq!(multi.options[1].conditions.len(), 1);
+        assert_eq!(multi.options[1].conditions[0].effect, select_effect::COLOUR);
+        assert_eq!(multi.options[1].conditions[0].argument, Some(Expr::Int(3)));
+        assert_eq!(multi.options[2].text, Expr::Str(b"Win1".to_vec()));
     }
 }

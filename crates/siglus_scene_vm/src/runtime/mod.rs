@@ -3802,6 +3802,9 @@ impl CommandContext {
         if self.is_vm_key_disabled(k) {
             return false;
         }
+        if !Self::is_modifier_key(k) && self.handle_mwnd_selection_key(k) {
+            return false;
+        }
         if allow_stage_button_nav
             && !editbox_active
             && !self.has_active_mwnd_selection()
@@ -3825,11 +3828,8 @@ impl CommandContext {
             return false;
         }
 
-        let handled_mwnd_selection = self.handle_mwnd_selection_key(k);
-
         // Stage group selection runtime: map Enter/Escape to a decision.
-        if !handled_mwnd_selection
-            && let Some((form_id, stage_idx, group_idx)) = self.globals.focused_stage_group
+        if let Some((form_id, stage_idx, group_idx)) = self.globals.focused_stage_group
             && let Some(st) = self.globals.stage_forms.get_mut(&form_id)
             && let Some(list) = st.group_lists.get_mut(&stage_idx)
             && let Some(g) = list.get_mut(group_idx)
@@ -4089,6 +4089,9 @@ impl CommandContext {
             self.globals.selbtn.pressed_inside = false;
             self.sync_selbtn_item_selection();
         }
+        if self.update_mwnd_selection_hover(x, y) {
+            return;
+        }
         if self.handle_msg_back_mouse_move() {
             return;
         }
@@ -4119,17 +4122,15 @@ impl CommandContext {
         if self.handle_selbtn_mouse_down(b) {
             return;
         }
-        let handled_mwnd_selection = self.handle_mwnd_selection_click(b);
+        if self.handle_mwnd_selection_click(b) {
+            return;
+        }
         self.input.on_mouse_down(b);
-        let handled_button = if !handled_mwnd_selection {
-            self.handle_object_button_mouse_down(b)
-        } else {
-            false
-        };
+        let handled_button = self.handle_object_button_mouse_down(b);
         if matches!(b, input::VmMouseButton::Right) && handled_button {
             self.suppress_next_right_syscom_open = true;
         }
-        if !handled_button && !handled_mwnd_selection {
+        if !handled_button {
             match b {
                 input::VmMouseButton::Left => {
                     let _ = self.stop_read_skip_by_decide_down(0x01);
@@ -7418,6 +7419,86 @@ impl CommandContext {
         None
     }
 
+    fn mwnd_selection_choice_selectable(choice: &globals::MwndSelectionChoice) -> bool {
+        choice.kind == TNM_SEL_ITEM_TYPE_ON_I64
+    }
+
+    fn mwnd_selection_step_cursor(
+        choices: &[globals::MwndSelectionChoice],
+        current: usize,
+        delta: isize,
+    ) -> usize {
+        if choices.is_empty() {
+            return 0;
+        }
+        let len = choices.len();
+        let mut idx = current.min(len - 1);
+        for _ in 0..len {
+            idx = if delta < 0 {
+                if idx == 0 { len - 1 } else { idx - 1 }
+            } else {
+                (idx + 1) % len
+            };
+            if Self::mwnd_selection_choice_selectable(&choices[idx]) {
+                return idx;
+            }
+        }
+        current.min(len - 1)
+    }
+
+    fn mwnd_selection_hit_index(&self, mx: i32, my: i32) -> Option<usize> {
+        let (form_id, stage_idx, mwnd_idx) = self.globals.focused_stage_mwnd?;
+        let m = self
+            .globals
+            .stage_forms
+            .get(&form_id)?
+            .mwnd_lists
+            .get(&stage_idx)?
+            .get(mwnd_idx)?;
+        let sel = m.selection.as_ref()?;
+        let (wx, wy) = m.window_pos.unwrap_or((0, 0));
+        let (rx, ry) = m.rep_pos.unwrap_or((0, 0));
+        let (ox, oy) = m.message_pos.unwrap_or((0, 0));
+        let base_x = wx.saturating_add(rx).saturating_add(ox);
+        let base_y = wy.saturating_add(ry).saturating_add(oy);
+        for (idx, choice) in sel.choices.iter().enumerate() {
+            if !Self::mwnd_selection_choice_selectable(choice) {
+                continue;
+            }
+            let (w, h) = choice.size;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let x0 = base_x.saturating_add(choice.pos.0) as i32;
+            let y0 = base_y.saturating_add(choice.pos.1) as i32;
+            let x1 = x0.saturating_add(w as i32);
+            let y1 = y0.saturating_add(h as i32);
+            if mx >= x0 && mx < x1 && my >= y0 && my < y1 {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn update_mwnd_selection_hover(&mut self, mx: i32, my: i32) -> bool {
+        let Some((form_id, stage_idx, mwnd_idx)) = self.globals.focused_stage_mwnd else {
+            return false;
+        };
+        if let Some(hit_idx) = self.mwnd_selection_hit_index(mx, my)
+            && let Some(sel) = self
+                .globals
+                .stage_forms
+                .get_mut(&form_id)
+                .and_then(|st| st.mwnd_lists.get_mut(&stage_idx))
+                .and_then(|list| list.get_mut(mwnd_idx))
+                .and_then(|m| m.selection.as_mut())
+        {
+            sel.cursor = hit_idx;
+            return true;
+        }
+        false
+    }
+
     fn handle_mwnd_selection_key(&mut self, k: input::VmKey) -> bool {
         let Some((form_id, stage_idx, mwnd_idx)) = self.globals.focused_stage_mwnd else {
             return false;
@@ -7436,6 +7517,7 @@ impl CommandContext {
         let mut handled = false;
         let mut close_anim: Option<(i64, i64)> = None;
         let mut result_to_push: Option<i64> = None;
+        let mut last_sel_msg: Option<String> = None;
         if let Some(st) = self.globals.stage_forms.get_mut(&form_id) {
             if let Some(list) = st.mwnd_lists.get_mut(&stage_idx) {
                 if let Some(m) = list.get_mut(mwnd_idx) {
@@ -7446,32 +7528,49 @@ impl CommandContext {
                     if let Some(sel) = m.selection.as_mut() {
                         handled = match k {
                             input::VmKey::ArrowUp => {
-                                if !sel.choices.is_empty() {
-                                    sel.cursor = if sel.cursor == 0 {
-                                        sel.choices.len() - 1
-                                    } else {
-                                        sel.cursor - 1
-                                    };
-                                }
+                                sel.cursor = Self::mwnd_selection_step_cursor(
+                                    &sel.choices,
+                                    sel.cursor,
+                                    -1,
+                                );
                                 true
                             }
                             input::VmKey::ArrowDown => {
-                                if !sel.choices.is_empty() {
-                                    sel.cursor = (sel.cursor + 1) % sel.choices.len();
-                                }
+                                sel.cursor =
+                                    Self::mwnd_selection_step_cursor(&sel.choices, sel.cursor, 1);
                                 true
                             }
                             input::VmKey::Enter => {
-                                sel.result = (sel.cursor as i64) + 1;
-                                result_to_push = Some(sel.result);
-                                close_after = sel.close_mwnd;
-                                clear_selection = true;
-                                clear_focus = true;
+                                let chosen = if sel.choices.is_empty() {
+                                    Some((0usize, String::new()))
+                                } else if sel
+                                    .choices
+                                    .get(sel.cursor)
+                                    .is_some_and(Self::mwnd_selection_choice_selectable)
+                                {
+                                    Some((sel.cursor, sel.choices[sel.cursor].text.clone()))
+                                } else {
+                                    sel.choices
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, c)| Self::mwnd_selection_choice_selectable(c))
+                                        .map(|(i, c)| (i, c.text.clone()))
+                                };
+                                if let Some((idx, text)) = chosen {
+                                    sel.cursor = idx;
+                                    sel.result = idx as i64;
+                                    result_to_push = Some(sel.result);
+                                    last_sel_msg = Some(text);
+                                    close_after = sel.close_mwnd;
+                                    clear_selection = true;
+                                    clear_focus = true;
+                                }
                                 true
                             }
                             input::VmKey::Escape if sel.cancel_enable => {
                                 sel.result = -1;
                                 result_to_push = Some(sel.result);
+                                last_sel_msg = Some("（キャンセル）".to_string());
                                 close_after = sel.close_mwnd;
                                 clear_selection = true;
                                 clear_focus = true;
@@ -7513,8 +7612,12 @@ impl CommandContext {
         if clear_focus {
             self.globals.focused_stage_mwnd = None;
         }
+        if let Some(msg) = last_sel_msg {
+            self.globals.syscom.system_extra_str_value = msg;
+        }
         if let Some(v) = result_to_push {
             self.stack.push(Value::Int(v));
+            self.notify_wait_key();
         }
         if let Some((ty, ms)) = close_anim {
             self.ui.begin_mwnd_close(ty, ms);
@@ -7536,10 +7639,13 @@ impl CommandContext {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "-".to_string());
         let trace_line = self.current_line_no;
+        let hit_idx = self.mwnd_selection_hit_index(self.input.mouse_x, self.input.mouse_y);
         let mut clear_focus = false;
         let mut handled = false;
         let mut close_anim: Option<(i64, i64)> = None;
         let mut result_to_push: Option<i64> = None;
+        let mut last_sel_msg: Option<String> = None;
+        let mut suppress_right_menu = false;
         if let Some(st) = self.globals.stage_forms.get_mut(&form_id) {
             if let Some(list) = st.mwnd_lists.get_mut(&stage_idx) {
                 if let Some(m) = list.get_mut(mwnd_idx) {
@@ -7550,16 +7656,51 @@ impl CommandContext {
                     if let Some(sel) = m.selection.as_mut() {
                         handled = match b {
                             input::VmMouseButton::Left => {
-                                sel.result = (sel.cursor as i64) + 1;
-                                result_to_push = Some(sel.result);
-                                close_after = sel.close_mwnd;
-                                clear_selection = true;
-                                clear_focus = true;
+                                let has_hit_rects = sel
+                                    .choices
+                                    .iter()
+                                    .any(|c| c.size.0 > 0 && c.size.1 > 0);
+                                let chosen_idx = if let Some(idx) = hit_idx {
+                                    Some(idx)
+                                } else if !has_hit_rects {
+                                    if sel
+                                        .choices
+                                        .get(sel.cursor)
+                                        .is_some_and(Self::mwnd_selection_choice_selectable)
+                                    {
+                                        Some(sel.cursor)
+                                    } else {
+                                        sel.choices
+                                            .iter()
+                                            .position(Self::mwnd_selection_choice_selectable)
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(idx) = chosen_idx {
+                                    sel.cursor = idx;
+                                    sel.result = idx as i64;
+                                    result_to_push = Some(sel.result);
+                                    last_sel_msg =
+                                        Some(sel.choices[idx].text.clone());
+                                    close_after = sel.close_mwnd;
+                                    clear_selection = true;
+                                    clear_focus = true;
+                                } else if sel.choices.is_empty() {
+                                    sel.result = 0;
+                                    result_to_push = Some(0);
+                                    last_sel_msg = Some(String::new());
+                                    close_after = sel.close_mwnd;
+                                    clear_selection = true;
+                                    clear_focus = true;
+                                }
                                 true
                             }
                             input::VmMouseButton::Right if sel.cancel_enable => {
                                 sel.result = -1;
                                 result_to_push = Some(sel.result);
+                                last_sel_msg = Some("（キャンセル）".to_string());
+                                suppress_right_menu = true;
                                 close_after = sel.close_mwnd;
                                 clear_selection = true;
                                 clear_focus = true;
@@ -7601,8 +7742,15 @@ impl CommandContext {
         if clear_focus {
             self.globals.focused_stage_mwnd = None;
         }
+        if suppress_right_menu {
+            self.suppress_next_right_syscom_open = true;
+        }
+        if let Some(msg) = last_sel_msg {
+            self.globals.syscom.system_extra_str_value = msg;
+        }
         if let Some(v) = result_to_push {
             self.stack.push(Value::Int(v));
+            self.notify_wait_key();
         }
         if let Some((ty, ms)) = close_anim {
             self.ui.begin_mwnd_close(ty, ms);
@@ -7832,91 +7980,158 @@ impl CommandContext {
                                 }
                             })
                             .collect(),
-                        msg_text: m
-                            .message_pages
-                            .iter()
-                            .map(|page| page.msg_text.as_str())
-                            .chain(std::iter::once(m.msg_text.as_str()))
-                            .collect::<String>(),
-                        glyphs: m
-                            .message_pages
-                            .iter()
-                            .flat_map(|page| page.glyphs.iter())
-                            .chain(m.glyphs.iter())
-                            .map(|g| {
-                                let mut color_no = g.moji_color_no;
-                                let mut shadow_color_no = g.shadow_color_no;
-                                let mut fuchi_color_no = g.fuchi_color_no;
-                                if let Some(button) = &g.message_button {
-                                    let button_state = st
-                                        .group_lists
-                                        .get(stage_idx)
-                                        .and_then(|groups| {
-                                            groups.get(button.group_no.max(0) as usize)
-                                        })
-                                        .map(|group| {
-                                            if group.pushed_button_no == button.btn_no {
-                                                2
-                                            } else if group.hit_button_no == button.btn_no {
-                                                1
-                                            } else {
-                                                0
+                        msg_text: {
+                            let mut combined = m
+                                .message_pages
+                                .iter()
+                                .map(|page| page.msg_text.as_str())
+                                .chain(std::iter::once(m.msg_text.as_str()))
+                                .collect::<String>();
+                            if let Some(sel) = m.selection.as_ref() {
+                                for choice in &sel.choices {
+                                    if choice.kind == 0 {
+                                        continue;
+                                    }
+                                    if !combined.is_empty() && !combined.ends_with('\n') {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(&choice.text);
+                                }
+                            }
+                            combined
+                        },
+                        glyphs: {
+                            let mut out: Vec<crate::runtime::ui::MwndGlyphProjection> = m
+                                .message_pages
+                                .iter()
+                                .flat_map(|page| page.glyphs.iter())
+                                .chain(m.glyphs.iter())
+                                .map(|g| {
+                                    let mut color_no = g.moji_color_no;
+                                    let mut shadow_color_no = g.shadow_color_no;
+                                    let mut fuchi_color_no = g.fuchi_color_no;
+                                    if let Some(button) = &g.message_button {
+                                        let button_state = st
+                                            .group_lists
+                                            .get(stage_idx)
+                                            .and_then(|groups| {
+                                                groups.get(button.group_no.max(0) as usize)
+                                            })
+                                            .map(|group| {
+                                                if group.pushed_button_no == button.btn_no {
+                                                    2
+                                                } else if group.hit_button_no == button.btn_no {
+                                                    1
+                                                } else {
+                                                    0
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        if let Some(action) = self
+                                            .tables
+                                            .message_button_templates
+                                            .get(button.action_no.max(0) as usize)
+                                        {
+                                            let button_color = action.color_no[button_state];
+                                            if button_color >= 0 {
+                                                color_no = button_color;
+                                                // C_elm_mwnd_msg::frame resets both edge colors to
+                                                // the global MWND colors whenever a message-button
+                                                // state color is applied.
+                                                shadow_color_no = self.tables.mwnd_render.shadow_color;
+                                                fuchi_color_no = self.tables.mwnd_render.fuchi_color;
                                             }
-                                        })
-                                        .unwrap_or(0);
-                                    if let Some(action) = self
-                                        .tables
-                                        .message_button_templates
-                                        .get(button.action_no.max(0) as usize)
-                                    {
-                                        let button_color = action.color_no[button_state];
-                                        if button_color >= 0 {
-                                            color_no = button_color;
-                                            // C_elm_mwnd_msg::frame resets both edge colors to
-                                            // the global MWND colors whenever a message-button
-                                            // state color is applied.
-                                            shadow_color_no = self.tables.mwnd_render.shadow_color;
-                                            fuchi_color_no = self.tables.mwnd_render.fuchi_color;
                                         }
                                     }
+                                    let emoji = if g.moji_type == 0 {
+                                        None
+                                    } else {
+                                        select_emoji(g.size.max(1))
+                                    };
+                                    crate::runtime::ui::MwndGlyphProjection {
+                                        moji_type: g.moji_type,
+                                        code: g.code,
+                                        ch: g.ch,
+                                        x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                        y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                        size: g.size.max(1).min(i32::MAX as i64) as i32,
+                                        color: resolve_color(color_no),
+                                        shadow_color: resolve_color(shadow_color_no),
+                                        fuchi_color: resolve_color(fuchi_color_no),
+                                        shadow_mode: font_shadow_mode,
+                                        shadow: draw_shadow,
+                                        fuchi: draw_fuchi,
+                                        bold: font_bold && g.moji_type == 0,
+                                        reveal_index: g.reveal_index,
+                                        ruby: g.ruby,
+                                        appeared: g.appeared,
+                                        emoji_file: emoji.map(|(file, _)| file.to_string()),
+                                        emoji_font_size: emoji
+                                            .map(|(_, size)| size as i32)
+                                            .unwrap_or(0),
+                                        message_button: g.message_button.as_ref().map(|button| {
+                                            crate::runtime::ui::MwndMessageButtonProjection {
+                                                btn_no: button.btn_no,
+                                                group_no: button.group_no,
+                                                action_no: button.action_no,
+                                                se_no: button.se_no,
+                                            }
+                                        }),
+                                    }
+                                })
+                                .collect();
+                            if let Some(sel) = m.selection.as_ref() {
+                                for (choice_idx, choice) in sel.choices.iter().enumerate() {
+                                    if choice.kind == 0 {
+                                        continue;
+                                    }
+                                    let is_selected = choice_idx == sel.cursor
+                                        && choice.kind == TNM_SEL_ITEM_TYPE_ON_I64;
+                                    for g in &choice.glyphs {
+                                        let color = if g.moji_type == 1 {
+                                            resolve_color(0)
+                                        } else if choice.color >= 0 {
+                                            resolve_color(choice.color)
+                                        } else if is_selected {
+                                            (255, 255, 160)
+                                        } else if choice.kind == TNM_SEL_ITEM_TYPE_READ_I64 {
+                                            (160, 160, 160)
+                                        } else {
+                                            resolve_color(g.moji_color_no)
+                                        };
+                                        let emoji = if g.moji_type == 0 {
+                                            None
+                                        } else {
+                                            select_emoji(g.size.max(1))
+                                        };
+                                        out.push(crate::runtime::ui::MwndGlyphProjection {
+                                            moji_type: g.moji_type,
+                                            code: g.code,
+                                            ch: g.ch,
+                                            x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                            y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                            size: g.size.max(1).min(i32::MAX as i64) as i32,
+                                            color,
+                                            shadow_color: resolve_color(g.shadow_color_no),
+                                            fuchi_color: resolve_color(g.fuchi_color_no),
+                                            shadow_mode: font_shadow_mode,
+                                            shadow: draw_shadow,
+                                            fuchi: draw_fuchi,
+                                            bold: font_bold && g.moji_type == 0,
+                                            reveal_index: 0,
+                                            ruby: false,
+                                            appeared: true,
+                                            emoji_file: emoji.map(|(file, _)| file.to_string()),
+                                            emoji_font_size: emoji
+                                                .map(|(_, size)| size as i32)
+                                                .unwrap_or(0),
+                                            message_button: None,
+                                        });
+                                    }
                                 }
-                                let emoji = if g.moji_type == 0 {
-                                    None
-                                } else {
-                                    select_emoji(g.size.max(1))
-                                };
-                                crate::runtime::ui::MwndGlyphProjection {
-                                    moji_type: g.moji_type,
-                                    code: g.code,
-                                    ch: g.ch,
-                                    x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    size: g.size.max(1).min(i32::MAX as i64) as i32,
-                                    color: resolve_color(color_no),
-                                    shadow_color: resolve_color(shadow_color_no),
-                                    fuchi_color: resolve_color(fuchi_color_no),
-                                    shadow_mode: font_shadow_mode,
-                                    shadow: draw_shadow,
-                                    fuchi: draw_fuchi,
-                                    bold: font_bold && g.moji_type == 0,
-                                    reveal_index: g.reveal_index,
-                                    ruby: g.ruby,
-                                    appeared: g.appeared,
-                                    emoji_file: emoji.map(|(file, _)| file.to_string()),
-                                    emoji_font_size: emoji
-                                        .map(|(_, size)| size as i32)
-                                        .unwrap_or(0),
-                                    message_button: g.message_button.as_ref().map(|button| {
-                                        crate::runtime::ui::MwndMessageButtonProjection {
-                                            btn_no: button.btn_no,
-                                            group_no: button.group_no,
-                                            action_no: button.action_no,
-                                            se_no: button.se_no,
-                                        }
-                                    }),
-                                }
-                            })
-                            .collect(),
+                            }
+                            out
+                        },
                         open: m.open,
                         open_anime_type: m.open_anime_type,
                         open_anime_time: m.open_anime_time,

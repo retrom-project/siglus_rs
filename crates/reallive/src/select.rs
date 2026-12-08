@@ -9,7 +9,7 @@
 
 use anyhow::Result;
 
-use crate::bytecode::{Select, select_effect};
+use crate::bytecode::{Select, SelectOption, select_effect};
 use crate::input::{Button, InputEvent, Key};
 use crate::machine::{LongOp, Machine};
 use crate::nls::cell_width;
@@ -31,9 +31,17 @@ pub struct Choice {
 
 /// Evaluates options; returns the visible ones and the initial cursor.
 pub fn evaluate(machine: &mut Machine, select: &Select) -> Result<(Vec<Choice>, Option<usize>)> {
+    evaluate_options(machine, &select.options)
+}
+
+/// Evaluates a slice of select-style options (used by `select` and `MULTI_MESSAGE`).
+pub fn evaluate_options(
+    machine: &mut Machine,
+    options: &[SelectOption],
+) -> Result<(Vec<Choice>, Option<usize>)> {
     let mut choices = Vec::new();
     let mut cursor = None;
-    for (index, option) in select.options.iter().enumerate() {
+    for (index, option) in options.iter().enumerate() {
         let text = machine.eval_str(&option.text)?;
         let mut choice = Choice {
             index,

@@ -745,6 +745,31 @@ impl System {
         self.macros.len() as i32
     }
 
+    /// Clears all recorded screen macros (`0x0b:0x30`, `0x0b:0x05/0x06`, `0x0b:0x22`).
+    pub fn clear_macros(&mut self) {
+        self.macros.clear();
+    }
+
+    /// Pops the last `count` entries from the screen macro stack (`0x0b:0x31`).
+    pub fn pop_macros(&mut self, count: i32) {
+        if count <= 0 {
+            return;
+        }
+        let n = count as usize;
+        if self.macros.len() <= n {
+            self.macros.clear();
+        } else {
+            self.macros.truncate(self.macros.len() - n);
+        }
+    }
+
+    /// Pushes `count` inert sentinel entries onto the macro stack (`0x0b:0x32`).
+    pub fn push_dummy_macros(&mut self, count: i32) {
+        for _ in 0..count.max(0) {
+            self.stack_macro(MacroItem::new(999));
+        }
+    }
+
     /// Rebuilds the screen from the recorded draws.
     fn redraw_macros(&mut self) {
         for item in self.macros.clone() {
@@ -907,27 +932,34 @@ impl System {
     /// Loads the picture into buffer 1; the caller then
     /// runs `effect` to reveal it.
     pub fn snr_load_effect(&mut self, name: &[u8], effect: &Effect) {
+        self.snr_load_effect_with_macro(name, effect, true);
+    }
+
+    /// Loads the picture into buffer 1, optionally recording a screen macro.
+    pub fn snr_load_effect_with_macro(&mut self, name: &[u8], effect: &Effect, record_macro: bool) {
         let text = nls::decode(name);
-        let mut item = MacroItem::new(0x00);
-        item.files.push(name.to_vec());
-        item.args[..15].copy_from_slice(&[
-            effect.sx1,
-            effect.sy1,
-            effect.sx2,
-            effect.sy2,
-            effect.dx,
-            effect.dy,
-            effect.steptime as i32,
-            effect.cmd,
-            effect.mask,
-            effect.arg1,
-            effect.arg2,
-            effect.arg3,
-            effect.step,
-            effect.arg5,
-            effect.arg6,
-        ]);
-        self.stack_macro(item);
+        if record_macro {
+            let mut item = MacroItem::new(0x00);
+            item.files.push(name.to_vec());
+            item.args[..15].copy_from_slice(&[
+                effect.sx1,
+                effect.sy1,
+                effect.sx2,
+                effect.sy2,
+                effect.dx,
+                effect.dy,
+                effect.steptime as i32,
+                effect.cmd,
+                effect.mask,
+                effect.arg2,
+                effect.arg3,
+                effect.arg4,
+                effect.step,
+                effect.arg5,
+                effect.arg6,
+            ]);
+            self.stack_macro(item);
+        }
         let image = self.load_named(&text);
         if image.is_some() || Self::is_working_name(name) {
             self.gfx.load_file(image.as_ref(), 1);

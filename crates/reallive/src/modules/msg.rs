@@ -2,10 +2,67 @@
 
 use anyhow::Result;
 
-use crate::bytecode::Command;
+use crate::bytecode::{Command, CommandKind};
 use crate::machine::{Machine, Next, SavepointKind};
 use crate::text::Ruby;
-use crate::textout::{self, PauseKind, PauseOp, TextoutOp};
+use crate::textout::{self, MultiMessageEntry, MultiMessageOp, PauseKind, PauseOp, TextoutOp};
+
+/// Displays `op<0:003:00112>` (`MULTI_MESSAGE`) option texts across target windows.
+pub fn multi_message(machine: &mut Machine, command: &Command) -> Result<Next> {
+    let CommandKind::MultiMessage(multi) = &command.kind else {
+        return dispatch(machine, command);
+    };
+    let active = machine.sys.text.active;
+    let window_count = machine.sys.text.states.len();
+    let mut target_windows = Vec::with_capacity(multi.windows.len());
+    for expr in &multi.windows {
+        let value = machine.eval_int(expr)?;
+        let resolved = usize::try_from(value)
+            .ok()
+            .filter(|&w| w < window_count && w < 64)
+            .unwrap_or(active);
+        target_windows.push(resolved);
+    }
+    let (choices, _) = crate::select::evaluate_options(machine, &multi.options)?;
+    let mut used_windows = vec![false; window_count];
+    let mut entries = Vec::new();
+    for (vis_idx, choice) in choices.iter().enumerate() {
+        if choice.blank {
+            continue;
+        }
+        let text = {
+            let memory = &machine.memory;
+            textout::interpret_names(&choice.text, |local, index| {
+                memory.name(local, index).to_owned()
+            })
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let window = target_windows.get(vis_idx).copied().unwrap_or(active);
+        let line_break_before = used_windows.get(window).copied().unwrap_or(false);
+        if let Some(slot) = used_windows.get_mut(window) {
+            *slot = true;
+        }
+        machine.sys.text.log.push(text.clone());
+        entries.push(MultiMessageEntry::new(
+            window,
+            &text,
+            choice.colour,
+            line_break_before,
+        ));
+    }
+    if !entries.is_empty() {
+        if machine.sys.text.page_is_empty()
+            && machine.should_set_savepoint(SavepointKind::Message)
+        {
+            machine.mark_savepoint();
+        }
+        let op = MultiMessageOp::new(machine, entries);
+        machine.push_long_op(Box::new(op));
+    }
+    Ok(Next::Advance)
+}
 
 /// Displays text from a text element or `strout`.
 pub fn textout(machine: &mut Machine, text: &str) -> Result<()> {
@@ -227,11 +284,14 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // MESSAGE_SPEED(speed): this message's speed.
         108 => machine.sys.text.speed_override = Some(machine.int_param(command, 0)?),
-        // MULTI_MESSAGE(window...): the text goes to the first window named.
+        // MULTI_MESSAGE is decoded as CommandKind::MultiMessage and dispatched
+        // through `multi_message`; keep a safe fallback for plain invocations.
         112 => {
-            let window = machine.int_param(command, 0)?;
-            let count = machine.sys.text.states.len() as i32;
-            machine.sys.text.active = window.clamp(0, count - 1) as usize;
+            if Machine::param_count(command) > 0 {
+                let window = machine.int_param(command, 0)?;
+                let count = machine.sys.text.states.len() as i32;
+                machine.sys.text.active = window.clamp(0, count - 1) as usize;
+            }
         }
         // SYSBTN_OPEN / _CLOSE([time]): the floating system buttons, which
         // this interface does not have.

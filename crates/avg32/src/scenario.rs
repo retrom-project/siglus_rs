@@ -1056,7 +1056,10 @@ impl Scenario {
                 let name = self.text(sys);
                 let index = self.value(sys);
                 let effect = sys.copy_sel(index);
-                sys.snr_load_effect(&name, &effect);
+                if subcommand == 0x05 {
+                    sys.clear_macros();
+                }
+                sys.snr_load_effect_with_macro(&name, &effect, subcommand != 0x01);
                 self.start_effect(sys, effect);
             }
             0x02 | 0x04 | 0x06 => {
@@ -1065,27 +1068,11 @@ impl Scenario {
                 for value in &mut values {
                     *value = self.value(sys);
                 }
-                let effect = Effect {
-                    sx1: values[0],
-                    sy1: values[1],
-                    sx2: values[2],
-                    sy2: values[3],
-                    dx: values[4],
-                    dy: values[5],
-                    steptime: values[6].max(0) as u32,
-                    cmd: values[7],
-                    mask: values[8],
-                    arg1: values[9],
-                    arg2: values[10],
-                    arg3: values[11],
-                    step: values[12],
-                    arg5: values[13],
-                    arg6: values[14],
-                    srcpdt: 1,
-                    dstpdt: 0,
-                    ..Effect::default()
-                };
-                sys.snr_load_effect(&name, &effect);
+                let effect = Effect::from_sel(&values);
+                if subcommand == 0x06 {
+                    sys.clear_macros();
+                }
+                sys.snr_load_effect_with_macro(&name, &effect, subcommand != 0x02);
                 self.start_effect(sys, effect);
             }
             0x09 | 0x10 | 0x54 => {
@@ -1101,6 +1088,7 @@ impl Scenario {
                 let count = self.byte();
                 let mut name = if subcommand == 0x22 {
                     let base = self.text(sys);
+                    sys.clear_macros();
                     sys.snr_multi_load_file(&base);
                     base
                 } else {
@@ -1148,9 +1136,14 @@ impl Scenario {
                 sys.snr_commit_multi();
                 self.start_effect(sys, effect);
             }
-            0x30 => {}
-            0x31 | 0x32 => {
-                self.value(sys);
+            0x30 => sys.clear_macros(),
+            0x31 => {
+                let count = self.value(sys);
+                sys.pop_macros(count);
+            }
+            0x32 => {
+                let count = self.value(sys);
+                sys.push_dummy_macros(count);
             }
             0x33 => {
                 let index = self.value(sys);
@@ -1564,7 +1557,17 @@ impl Scenario {
                 self.wait_cmd = 0;
                 self.cmd = 0;
             }
-            0x10..=0x13 => {
+            0x10 | 0x11 => {
+                self.wait_cmd = 0;
+                self.cmd = 0;
+            }
+            0x12 => {
+                sys.skip_mode = true;
+                self.wait_cmd = 0;
+                self.cmd = 0;
+            }
+            0x13 => {
+                sys.skip_mode = false;
                 self.wait_cmd = 0;
                 self.cmd = 0;
             }
@@ -3030,5 +3033,174 @@ mod tests {
         assert_eq!(strcmp(b"abc", b"abc"), 0);
         assert!(strcmp(b"abc", b"abd") < 0);
         assert!(strcmp(b"abcd", b"abc") > 0);
+    }
+
+    fn encode_scene_const(v: u32) -> Vec<u8> {
+        if v < 16 {
+            vec![0x10 | (v as u8)]
+        } else if v < 4096 {
+            vec![0x20 | ((v & 0x0f) as u8), ((v >> 4) & 0xff) as u8]
+        } else {
+            vec![
+                0x40 | ((v & 0x0f) as u8),
+                ((v >> 4) & 0xff) as u8,
+                ((v >> 12) & 0xff) as u8,
+                ((v >> 20) & 0xff) as u8,
+            ]
+        }
+    }
+
+    fn synthetic_avg32(code: Vec<u8>) -> (System, Scenario) {
+        let root = std::path::PathBuf::from(".");
+        let ini = crate::ini::Ini::default();
+        let resources = crate::resource::Avg32Resources::from_ini(&root, &ini);
+        let game = crate::game::Avg32Game {
+            layout: crate::game::GameLayout {
+                kind: crate::game::EngineKind::Avg32,
+                root,
+                gameexe_ini: None,
+                gameexe_dat: None,
+                scene_pck: None,
+                seen_archive: None,
+                seen_directory: None,
+                pdt_root: None,
+                uk2_config: None,
+                evidence: Vec::new(),
+            },
+            ini,
+            resources,
+        };
+        let mut sys = System::new(game, crate::system::Clock::Virtual(0), false, false);
+        let mut scenario = Scenario::new(&mut sys, 0);
+        sys.running = true;
+        scenario.data = code;
+        scenario.code_offset = 0;
+        scenario.pos = 0;
+        scenario.cmd = 0;
+        (sys, scenario)
+    }
+
+    fn step_one(scenario: &mut Scenario, sys: &mut System) {
+        if scenario.cmd == 0 {
+            scenario.cmd = scenario.byte();
+        }
+        scenario.decode(sys);
+    }
+
+    #[test]
+    fn inline_graphics_load_maps_effect_args_identically_to_from_sel() {
+        let values = [1, 2, 300, 200, 10, 20, 40, 120, 1, 7, 8, 9, 16, 11, 12];
+        let mut code = vec![0x0b, 0x04];
+        code.extend_from_slice(b"BG01\0");
+        for &v in &values {
+            code.extend(encode_scene_const(v as u32));
+        }
+        let (mut sys, mut scenario) = synthetic_avg32(code);
+        step_one(&mut scenario, &mut sys);
+
+        let expected = Effect::from_sel(&values);
+        assert_eq!(scenario.effect.sx1, expected.sx1);
+        assert_eq!(scenario.effect.sy1, expected.sy1);
+        assert_eq!(scenario.effect.sx2, expected.sx2);
+        assert_eq!(scenario.effect.sy2, expected.sy2);
+        assert_eq!(scenario.effect.dx, expected.dx);
+        assert_eq!(scenario.effect.dy, expected.dy);
+        assert_eq!(scenario.effect.steptime, expected.steptime);
+        assert_eq!(scenario.effect.cmd, expected.cmd);
+        assert_eq!(scenario.effect.mask, expected.mask);
+        assert_eq!(scenario.effect.arg1, 0);
+        assert_eq!(scenario.effect.arg2, 7);
+        assert_eq!(scenario.effect.arg3, 8);
+        assert_eq!(scenario.effect.arg4, 9);
+        assert_eq!(scenario.effect.step, 16);
+        assert_eq!(scenario.effect.arg5, 11);
+        assert_eq!(scenario.effect.arg6, 12);
+    }
+
+    #[test]
+    fn graphics_load_macro_stack_ops_match_native_semantics() {
+        let mut code = Vec::new();
+        // 0x0b:0x01 and 0x0b:0x02 do NOT push macros.
+        code.extend_from_slice(&[0x0b, 0x01]);
+        code.extend_from_slice(b"A\0");
+        code.extend(encode_scene_const(0));
+        code.extend_from_slice(&[0x0b, 0x02]);
+        code.extend_from_slice(b"B\0");
+        for _ in 0..15 {
+            code.extend(encode_scene_const(0));
+        }
+        // 0x0b:0x33 -> F[0] should be 0.
+        code.extend_from_slice(&[0x0b, 0x33]);
+        code.extend(encode_scene_const(0));
+
+        // 0x0b:0x03 and 0x0b:0x04 push macros -> count = 2.
+        code.extend_from_slice(&[0x0b, 0x03]);
+        code.extend_from_slice(b"C\0");
+        code.extend(encode_scene_const(0));
+        code.extend_from_slice(&[0x0b, 0x04]);
+        code.extend_from_slice(b"D\0");
+        for _ in 0..15 {
+            code.extend(encode_scene_const(0));
+        }
+        // 0x0b:0x32(3) pushes 3 dummy sentinels -> count = 5.
+        code.extend_from_slice(&[0x0b, 0x32]);
+        code.extend(encode_scene_const(3));
+        // 0x0b:0x33 -> F[1] should be 5.
+        code.extend_from_slice(&[0x0b, 0x33]);
+        code.extend(encode_scene_const(1));
+
+        // 0x0b:0x31(2) pops 2 entries -> count = 3.
+        code.extend_from_slice(&[0x0b, 0x31]);
+        code.extend(encode_scene_const(2));
+        // 0x0b:0x33 -> F[2] should be 3.
+        code.extend_from_slice(&[0x0b, 0x33]);
+        code.extend(encode_scene_const(2));
+
+        // 0x0b:0x05 clears prior macros before pushing 1 -> count = 1.
+        code.extend_from_slice(&[0x0b, 0x05]);
+        code.extend_from_slice(b"E\0");
+        code.extend(encode_scene_const(0));
+        code.extend_from_slice(&[0x0b, 0x33]);
+        code.extend(encode_scene_const(3));
+
+        // 0x0b:0x22 clears prior macros before recording multi-load -> count = 1.
+        code.extend_from_slice(&[0x0b, 0x22, 0]);
+        code.extend_from_slice(b"F\0");
+        code.extend(encode_scene_const(0));
+        code.extend_from_slice(&[0x0b, 0x33]);
+        code.extend(encode_scene_const(4));
+
+        // 0x0b:0x30 clears all macros -> count = 0.
+        code.extend_from_slice(&[0x0b, 0x30]);
+        code.extend_from_slice(&[0x0b, 0x33]);
+        code.extend(encode_scene_const(5));
+
+        let (mut sys, mut scenario) = synthetic_avg32(code);
+        for _ in 0..32 {
+            if scenario.pos as usize >= scenario.data.len() {
+                break;
+            }
+            step_one(&mut scenario, &mut sys);
+        }
+
+        assert_eq!(sys.flags.value(0), 0);
+        assert_eq!(sys.flags.value(1), 5);
+        assert_eq!(sys.flags.value(2), 3);
+        assert_eq!(sys.flags.value(3), 1);
+        assert_eq!(sys.flags.value(4), 1);
+        assert_eq!(sys.flags.value(5), 0);
+    }
+
+    #[test]
+    fn wait_0x19_subcommands_12_and_13_toggle_skip_mode() {
+        let code = vec![0x19, 0x12, 0x19, 0x13];
+        let (mut sys, mut scenario) = synthetic_avg32(code);
+        assert!(!sys.skip_mode);
+
+        step_one(&mut scenario, &mut sys);
+        assert!(sys.skip_mode);
+
+        step_one(&mut scenario, &mut sys);
+        assert!(!sys.skip_mode);
     }
 }

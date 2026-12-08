@@ -1045,29 +1045,45 @@ pub(crate) fn initial_select_ini_append(project_dir: &Path) -> SelectIniAppendEn
         })
 }
 
+const SCENE_PCK_CANDIDATES: &[&str] = &[
+    "Scene.pck",
+    "SceneEN.pck",
+    "SceneZH.pck",
+    "SceneZHTW.pck",
+    "SceneDE.pck",
+    "SceneES.pck",
+    "SceneFR.pck",
+    "SceneID.pck",
+];
+
 /// Resolve the one active Scene.pck used by the original lexer.
 ///
 /// The C++ path is `Gp_dir->exe_dir + "\\" + Gp_dir->append_dir +
 /// "\\Scene.pck"`; it does not scan later append entries when a scene name is
 /// missing.  Keeping the active append explicit is important because save/load
-/// and return-to-menu can legitimately switch Scene.pck.
+/// and return-to-menu can legitimately switch Scene.pck.  Localized Steam
+/// editions ship `SceneZH.pck`, `SceneEN.pck`, etc. matching `GAMEEXE_CANDIDATES`.
 pub fn find_scene_pck_path_for_append(project_dir: &Path, append_dir: &str) -> Result<PathBuf> {
     let mut base = project_dir.to_path_buf();
     if !append_dir.is_empty() {
         base = base.join(append_dir);
     }
-    let candidate = base.join("Scene.pck");
-    if let Some(path) = resolve_windows_case_insensitive_file(&candidate)? {
-        return Ok(path);
+    for name in SCENE_PCK_CANDIDATES {
+        let candidate = base.join(name);
+        if let Some(path) = resolve_windows_case_insensitive_file(&candidate)? {
+            return Ok(path);
+        }
     }
 
     // Historical extracted layouts used by this port sometimes place the root
     // Scene.pck under Data/. Preserve that compatibility only for the empty
     // append; an explicit Select.ini append must remain exact like C++.
     if append_dir.is_empty() {
-        let legacy = project_dir.join("Data").join("Scene.pck");
-        if let Some(path) = resolve_windows_case_insensitive_file(&legacy)? {
-            return Ok(path);
+        for name in SCENE_PCK_CANDIDATES {
+            let legacy = project_dir.join("Data").join(name);
+            if let Some(path) = resolve_windows_case_insensitive_file(&legacy)? {
+                return Ok(path);
+            }
         }
     }
 
@@ -1804,4 +1820,34 @@ pub(crate) fn resolve_dat_file_path(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod localized_root_tests {
+    use super::*;
+
+    #[test]
+    fn find_scene_pck_and_gameexe_resolve_localized_steam_filenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "siglus-localized-root-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("GameexeZH.dat"), b"dummy").unwrap();
+        std::fs::write(dir.join("SceneZH.pck"), b"dummy").unwrap();
+
+        let gameexe = find_initial_gameexe_path(&dir).expect("GameexeZH.dat");
+        let scene = find_scene_pck_path(&dir).expect("SceneZH.pck");
+        assert_eq!(
+            gameexe.file_name().and_then(|n| n.to_str()),
+            Some("GameexeZH.dat")
+        );
+        assert_eq!(
+            scene.file_name().and_then(|n| n.to_str()),
+            Some("SceneZH.pck")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

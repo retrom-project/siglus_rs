@@ -652,6 +652,143 @@ impl LongOp for TextoutOp {
     }
 }
 
+/// One target stream within `MULTI_MESSAGE` (`op<0:003:00112>`).
+#[derive(Debug)]
+pub struct MultiMessageEntry {
+    pub window: usize,
+    chars: Vec<char>,
+    at: usize,
+    colour: Option<i32>,
+    line_break_before: bool,
+    started: bool,
+}
+
+impl MultiMessageEntry {
+    pub fn new(window: usize, text: &str, colour: Option<i32>, line_break_before: bool) -> Self {
+        Self {
+            window,
+            chars: text.chars().collect(),
+            at: 0,
+            colour,
+            line_break_before,
+            started: false,
+        }
+    }
+}
+
+/// Displays multiple `MULTI_MESSAGE` entries across their target windows.
+#[derive(Debug)]
+pub struct MultiMessageOp {
+    entries: Vec<MultiMessageEntry>,
+    last: u64,
+    budget: f64,
+    instant: bool,
+}
+
+impl MultiMessageOp {
+    pub fn new(machine: &Machine, entries: Vec<MultiMessageEntry>) -> Self {
+        let sys = &machine.sys;
+        let instant = sys.text.fast_text
+            || sys.settings.message_no_wait
+            || sys.should_fast_forward()
+            || sys
+                .text
+                .speed_override
+                .unwrap_or(sys.settings.message_speed)
+                <= 0;
+        Self {
+            entries,
+            last: sys.now(),
+            budget: 1.0,
+            instant,
+        }
+    }
+
+    fn display_entry(entry: &mut MultiMessageEntry, machine: &mut Machine, mut count: usize) -> bool {
+        let index = entry.window;
+        if index >= machine.sys.text.states.len() {
+            entry.at = entry.chars.len();
+            return true;
+        }
+        if !entry.started {
+            entry.started = true;
+            if entry.line_break_before {
+                line_break(&mut machine.sys, index);
+            }
+        }
+        let saved_colour = entry.colour.map(|c| {
+            let prev = machine.sys.text.states[index].colour_override;
+            machine.sys.text.states[index].colour_override = Some((c, -1));
+            prev
+        });
+        while entry.at < entry.chars.len() && count > 0 {
+            let c = entry.chars[entry.at];
+            if c == '【' {
+                if let Some(end) = entry.chars[entry.at..].iter().position(|&c| c == '】') {
+                    let name: String = entry.chars[entry.at + 1..entry.at + end].iter().collect();
+                    let next = entry.chars.get(entry.at + end + 1).copied();
+                    set_name(&mut machine.sys, index, &name, next);
+                    entry.at += end + 1;
+                    continue;
+                }
+            }
+            if !place_char(&mut machine.sys, index, c, &entry.chars[entry.at + 1..]) {
+                // Target window page is full; finish this entry cleanly without
+                // blocking sibling windows in the same MULTI_MESSAGE block.
+                entry.at = entry.chars.len();
+                break;
+            }
+            entry.at += 1;
+            count -= 1;
+        }
+        if let Some(prev) = saved_colour {
+            machine.sys.text.states[index].colour_override = prev;
+        }
+        entry.at >= entry.chars.len()
+    }
+}
+
+impl LongOp for MultiMessageOp {
+    fn step(&mut self, machine: &mut Machine) -> Result<bool> {
+        for entry in &self.entries {
+            if entry.window < machine.sys.text.states.len() {
+                open_window(&mut machine.sys, entry.window);
+            }
+        }
+        if machine.sys.input.take_press(Button::Left) || machine.sys.should_fast_forward() {
+            self.instant = true;
+        }
+        let count = if self.instant {
+            usize::MAX
+        } else {
+            let now = machine.sys.now();
+            let sys = &machine.sys;
+            let speed = f64::from(
+                sys.text
+                    .speed_override
+                    .unwrap_or(sys.settings.message_speed)
+                    .max(1),
+            );
+            self.budget += (now - self.last) as f64 / speed;
+            self.last = now;
+            let n = self.budget.floor() as usize;
+            self.budget -= n as f64;
+            n
+        };
+        let mut all_done = true;
+        for entry in &mut self.entries {
+            if entry.at < entry.chars.len() && !Self::display_entry(entry, machine, count) {
+                all_done = false;
+            }
+        }
+        Ok(all_done)
+    }
+
+    fn name(&self) -> &'static str {
+        "multi_message"
+    }
+}
+
 /// Waits for the player at the end of a paragraph or page.
 #[derive(Debug)]
 pub struct PauseOp {
