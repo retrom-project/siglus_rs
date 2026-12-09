@@ -54,7 +54,17 @@ export async function create(options) {
     const view = projectView(files, isSiglus ? language : "original", options.readFile);
     if (isSiglus && !view.exists("key.toml")) {
       let config = "override_string_encryption = \"mdl\"\n";
-      if (view.exists("Gameexe.dat")) config = retrom_resource_key(await view.original("Gameexe.dat"), await view.original("Scene.pck"));
+      const gameexeDat = [
+        "Gameexe.dat", "GameexeEN.dat", "GameexeZH.dat", "GameexeZHTW.dat",
+        "GameexeDE.dat", "GameexeES.dat", "GameexeFR.dat", "GameexeID.dat",
+      ].find(name => view.exists(name));
+      const scenePck = [
+        "Scene.pck", "SceneEN.pck", "SceneZH.pck", "SceneZHTW.pck",
+        "SceneDE.pck", "SceneES.pck", "SceneFR.pck", "SceneID.pck",
+      ].find(name => view.exists(name));
+      if (gameexeDat && scenePck) {
+        config = retrom_resource_key(await view.original(gameexeDat), await view.original(scenePck));
+      }
       view.set("key.toml", new TextEncoder().encode(config));
     }
     const storeConfig = isSiglus

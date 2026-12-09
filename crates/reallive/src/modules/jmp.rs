@@ -73,6 +73,7 @@ pub fn flow(machine: &mut Machine, command: &Command) -> Result<Next> {
             Ok(Next::Jumped)
         }
         CommandKind::Select(_) => crate::modules::sel::select(machine, command),
+        CommandKind::MultiMessage(_) => crate::modules::msg::multi_message(machine, command),
         CommandKind::Plain => dispatch(machine, command),
     }
 }

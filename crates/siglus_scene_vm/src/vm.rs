@@ -4697,14 +4697,10 @@ impl<'a> SceneVm<'a> {
                 }
                 self.drain_runtime_save_load_requests()?;
             }
-            CD_SEL_BLOCK_START => {
-                // Selection blocks are handled by higher-level UI commands.
-                // Keep a marker to avoid breaking control flow.
-            }
-            CD_SEL_BLOCK_END => {
-                // The original VM leaves a result on the int stack for certain selection constructs.
-                // Default to 0 (first choice) if scripts expect a value.
-                self.push_int(0);
+            CD_SEL_BLOCK_START | CD_SEL_BLOCK_END => {
+                // Native SiglusEngine's main VM dispatch rejects any opcode > 0x32
+                // as a pure no-op with zero stack effect; pushing a synthetic value
+                // here corrupts the int stack for subsequent instructions.
             }
 
             CD_EOF => {
@@ -16611,5 +16607,227 @@ mod call_frame_save_metadata_tests {
         assert_eq!(restored.return_pc, 0x1234);
         assert_eq!(restored.return_scene_name.as_deref(), Some("caller_scene"));
         assert_eq!(restored.return_line_no, 2605);
+    }
+
+    #[test]
+    fn cd_sel_block_end_does_not_corrupt_int_stack() {
+        let mut code = Vec::new();
+        code.push(constants::cd::PUSH);
+        code.extend_from_slice(&10i32.to_le_bytes()); // FM_INT
+        code.extend_from_slice(&42i32.to_le_bytes());
+        code.push(constants::cd::SEL_BLOCK_START);
+        code.push(constants::cd::SEL_BLOCK_END);
+        code.push(constants::cd::EOF);
+
+        let chunk = Box::leak(scene_chunk_with_code(&code).into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("scene stream");
+        let mut vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+
+        while vm.step().expect("step") {}
+        assert_eq!(vm.int_stack, vec![42]);
+    }
+
+    fn empty_test_vm() -> SceneVm<'static> {
+        let chunk = Box::leak(scene_chunk_with_code(&[]).into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("empty scene stream");
+        SceneVm::new(stream, CommandContext::new(PathBuf::from(".")))
+    }
+
+    #[test]
+    fn global_sel_and_selmsg_dispatch_parse_flat_args_return_zero_based_and_update_last_sel_msg() {
+        use crate::runtime::forms::codes;
+        use crate::runtime::input::{VmKey, VmMouseButton};
+
+        let mut vm = empty_test_vm();
+        let form = vm.ctx.ids.form_global_stage;
+
+        // GLOBAL.SEL routes to current_sel_mwnd (FRONT.MWND[1] by default),
+        // parses flat positional (str [, item_type [, color]]) arguments, and
+        // returns 0-based choice index on decide.
+        let mut sel_args = vec![
+            Value::Str("Hidden".into()),
+            Value::Int(0),
+            Value::Str("Alpha".into()),
+            Value::Int(1),
+            Value::Int(7),
+            Value::Str("ReadOnly".into()),
+            Value::Int(2),
+            Value::Str("Beta".into()),
+            Value::Int(1),
+        ];
+        vm.exec_command(
+            vec![constants::elm_value::GLOBAL_SEL],
+            0,
+            vm.cfg.fm_int,
+            &mut sel_args,
+        )
+        .expect("GLOBAL.SEL");
+        assert!(vm.ctx.wait_poll());
+        assert_eq!(vm.ctx.globals.focused_stage_mwnd, Some((form, 1, 1)));
+        let sel = vm.ctx.globals.stage_forms[&form].mwnd_lists[&1][1]
+            .selection
+            .as_ref()
+            .expect("selection opened on FRONT.MWND[1]");
+        assert_eq!(sel.disp_item_count, 3);
+        assert_eq!(sel.cursor, 1);
+        assert_eq!(sel.choices[0].kind, 0);
+        assert_eq!(sel.choices[1].kind, 1);
+        assert_eq!(sel.choices[1].color, 7);
+        assert_eq!(sel.choices[2].kind, 2);
+        assert_eq!(sel.choices[3].kind, 1);
+
+        // ArrowDown skips ReadOnly (kind=2) and lands on Beta (index 3).
+        vm.ctx.on_key_down(VmKey::ArrowDown);
+        assert_eq!(
+            vm.ctx.globals.stage_forms[&form].mwnd_lists[&1][1]
+                .selection
+                .as_ref()
+                .unwrap()
+                .cursor,
+            3
+        );
+        // Enter decides index 3 (0-based), closes MWND[1], releases wait_key,
+        // and updates GLOBAL.GET_LAST_SEL_MSG.
+        vm.ctx.on_key_down(VmKey::Enter);
+        assert!(!vm.ctx.wait_poll());
+        assert!(!vm.ctx.globals.stage_forms[&form].mwnd_lists[&1][1].open);
+        assert_eq!(vm.ctx.globals.focused_stage_mwnd, None);
+        assert_eq!(vm.ctx.stack.pop().and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(vm.ctx.globals.syscom.system_extra_str_value, "Beta");
+
+        // GLOBAL.SELMSG_CANCEL routes to current_mwnd (FRONT.MWND[0]), keeps it
+        // open after cancel, releases wait_key on Escape, and pushes -1.
+        let mut selmsg_args = vec![Value::Str("First".into()), Value::Str("Second".into())];
+        vm.exec_command(
+            vec![constants::elm_value::GLOBAL_SELMSG_CANCEL],
+            0,
+            vm.cfg.fm_int,
+            &mut selmsg_args,
+        )
+        .expect("GLOBAL.SELMSG_CANCEL");
+        assert!(vm.ctx.wait_poll());
+        assert_eq!(vm.ctx.globals.focused_stage_mwnd, Some((form, 1, 0)));
+        vm.ctx.on_key_down(VmKey::Escape);
+        assert!(!vm.ctx.wait_poll());
+        assert!(vm.ctx.globals.stage_forms[&form].mwnd_lists[&1][0].open);
+        assert_eq!(vm.ctx.stack.pop().and_then(|v| v.as_i64()), Some(-1));
+        assert_eq!(
+            vm.ctx.globals.syscom.system_extra_str_value,
+            "（キャンセル）"
+        );
+
+        // Mouse hover + left click on a laid-out choice returns 0-based index,
+        // and right-click cancel suppresses syscom menu open.
+        let mut click_args = vec![Value::Str("Top".into()), Value::Str("Bottom".into())];
+        vm.exec_command(
+            vec![constants::elm_value::GLOBAL_SEL_CANCEL],
+            0,
+            vm.cfg.fm_int,
+            &mut click_args,
+        )
+        .expect("GLOBAL.SEL_CANCEL");
+        let second_rect = {
+            let m = &vm.ctx.globals.stage_forms[&form].mwnd_lists[&1][1];
+            let (wx, wy) = m.window_pos.unwrap_or((0, 0));
+            let (rx, ry) = m.rep_pos.unwrap_or((0, 0));
+            let (ox, oy) = m.message_pos.unwrap_or((0, 0));
+            let c = &m.selection.as_ref().unwrap().choices[1];
+            (
+                (wx + rx + ox + c.pos.0) as i32 + 2,
+                (wy + ry + oy + c.pos.1) as i32 + 2,
+            )
+        };
+        vm.ctx.on_mouse_move(second_rect.0, second_rect.1);
+        vm.ctx.on_mouse_down(VmMouseButton::Left);
+        assert!(!vm.ctx.wait_poll());
+        assert_eq!(vm.ctx.stack.pop().and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(vm.ctx.globals.syscom.system_extra_str_value, "Bottom");
+
+        let mut rclick_args = vec![Value::Str("Cancelable".into())];
+        vm.exec_command(
+            vec![constants::elm_value::GLOBAL_SEL_CANCEL],
+            0,
+            vm.cfg.fm_int,
+            &mut rclick_args,
+        )
+        .expect("GLOBAL.SEL_CANCEL right click");
+        vm.ctx.on_mouse_down(VmMouseButton::Right);
+        vm.ctx.on_mouse_up(VmMouseButton::Right);
+        assert!(!vm.ctx.wait_poll());
+        assert!(vm.ctx.globals.syscom.pending_proc.is_none());
+        assert_eq!(vm.ctx.stack.pop().and_then(|v| v.as_i64()), Some(-1));
+
+        // Verify GLOBAL.GET_LAST_SEL_MSG reads the stored cancel label.
+        vm.exec_command(
+            vec![codes::ELM_GLOBAL_GET_LAST_SEL_MSG],
+            0,
+            vm.cfg.fm_str,
+            &mut vec![],
+        )
+        .expect("GLOBAL.GET_LAST_SEL_MSG");
+        assert_eq!(vm.pop_str().unwrap(), "（キャンセル）");
+    }
+
+    #[test]
+    fn global_editbox_clear_input_is_reachable_with_negative_elm_array() {
+        use crate::runtime::forms::codes;
+
+        let mut vm = empty_test_vm();
+        assert_eq!(vm.ctx.ids.elm_array, codes::ELM_ARRAY);
+        let form = vm.ctx.ids.form_global_editbox;
+        assert_ne!(form, 0);
+
+        vm.exec_command(
+            vec![
+                codes::ELM_GLOBAL_EDITBOX,
+                codes::ELM_ARRAY,
+                0,
+                constants::elm_value::EDITBOX_CREATE,
+            ],
+            0,
+            vm.cfg.fm_void,
+            &mut vec![Value::Int(10), Value::Int(10), Value::Int(120), Value::Int(30), Value::Int(16)],
+        )
+        .expect("editbox.create");
+        vm.ctx.globals.editbox_lists.get_mut(&form).unwrap().boxes[0].action_flag = 1;
+        assert!(vm.ctx.globals.editbox_lists[&form].boxes[0].is_decided());
+
+        vm.exec_command(
+            vec![
+                codes::ELM_GLOBAL_EDITBOX,
+                constants::elm_value::EDITBOXLIST_CLEAR_INPUT,
+            ],
+            0,
+            vm.cfg.fm_void,
+            &mut vec![],
+        )
+        .expect("global.editbox.clear_input");
+        assert!(
+            !vm.ctx.globals.editbox_lists[&form].boxes[0].is_decided(),
+            "clear_input must reset editbox decision/cancel action flag"
+        );
+    }
+
+    #[test]
+    fn global_iapp_dummy_commands_preserve_return_contracts() {
+        let mut vm = empty_test_vm();
+
+        for op in [
+            constants::elm_value::GLOBAL___IAPP_DUMMY,
+            constants::elm_value::GLOBAL___IAPP_DUMMY2,
+        ] {
+            vm.exec_command(vec![op], 0, vm.cfg.fm_int, &mut vec![Value::Int(1)])
+                .expect("iapp dummy int");
+            assert_eq!(vm.pop_int().unwrap(), 0);
+        }
+
+        for op in [
+            constants::elm_value::GLOBAL___IAPP_DUMMY_STR,
+            constants::elm_value::GLOBAL___IAPP_DUMMY2_STR,
+        ] {
+            vm.exec_command(vec![op], 0, vm.cfg.fm_str, &mut vec![Value::Int(1)])
+                .expect("iapp dummy str");
+            assert_eq!(vm.pop_str().unwrap(), "");
+        }
     }
 }

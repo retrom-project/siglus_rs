@@ -37,10 +37,7 @@ fn editbox_cnt(ctx: &CommandContext) -> usize {
 }
 
 fn is_array_code(elm_array: i32, code: i32) -> bool {
-    if elm_array < 0 {
-        return code != 0;
-    }
-    code == elm_array
+    code == elm_array || code == crate::runtime::forms::codes::ELM_ARRAY
 }
 
 fn is_editbox_like_chain(ctx: &CommandContext, form_id: u32, chain: &[i32]) -> bool {

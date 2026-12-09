@@ -534,4 +534,92 @@ mod tests {
         engine.tick(16);
         assert_eq!(engine.machine.store, 1);
     }
+
+    #[test]
+    fn multi_message_outputs_to_multiple_windows_and_respects_hide_without_changing_active() {
+        use crate::bytecode::{Opcode, asm, select_effect};
+        use crate::expr::encode::{int, quoted};
+
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-multimsg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Gameexe.ini"),
+            "#SCREENSIZE_MOD=0\n#WINDOW.000.MOJI_SIZE=20\n#WINDOW.000.MOJI_CNT=20,4\n#WINDOW.001.MOJI_SIZE=20\n#WINDOW.001.MOJI_CNT=20,4\n",
+        )
+        .unwrap();
+
+        let mut code = asm::marker(0);
+        // 1) MULTI_MESSAGE without window list: both lines target active window 0
+        //    with a line break between them.
+        code.extend(asm::command(Opcode::new(0, 3, 112, 0), 2, &[]));
+        code.push(b'{');
+        code.extend(asm::line(1));
+        code.extend(quoted(b"Alpha"));
+        code.extend(asm::line(2));
+        code.extend(quoted(b"Beta"));
+        code.extend(asm::line(3));
+        code.push(b'}');
+        // 2) MULTI_MESSAGE with explicit (0, 1) window list and a hidden option.
+        code.extend(asm::command(Opcode::new(0, 3, 112, 0), 2, &[]));
+        code.push(b'(');
+        code.extend(int(0));
+        code.push(b',');
+        code.extend(int(1));
+        code.push(b')');
+        code.push(b'{');
+        code.extend(asm::line(4));
+        code.push(b'(');
+        code.push(b'(');
+        code.extend(int(1));
+        code.push(b')');
+        code.push(select_effect::HIDE);
+        code.push(b')');
+        code.extend(quoted(b"SkipMe"));
+        code.extend(asm::line(5));
+        code.extend(quoted(b"W0"));
+        code.extend(asm::line(6));
+        code.extend(quoted(b"W1"));
+        code.extend(asm::line(7));
+        code.push(b'}');
+        // Trailing marker so the final MultiMessageOp executes before scene EOF.
+        code.extend(asm::line(8));
+
+        let seen0 = crate::scenario::build(&code, &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let mut engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        engine.machine.sys.settings.message_no_wait = true;
+        engine.machine.sys.text.active = 0;
+        for _ in 0..8 {
+            engine.tick(16);
+        }
+
+        assert_eq!(engine.machine.sys.text.active, 0);
+        assert_eq!(
+            engine.machine.sys.text.log,
+            vec!["Alpha", "Beta", "W0", "W1"]
+        );
+        let win0: String = engine.machine.sys.text.states[0]
+            .chars
+            .iter()
+            .map(|c| c.c)
+            .collect();
+        let win1: String = engine.machine.sys.text.states[1]
+            .chars
+            .iter()
+            .map(|c| c.c)
+            .collect();
+        assert_eq!(win0, "AlphaBetaW0");
+        assert_eq!(win1, "W1");
+        // Alpha and Beta were placed on distinct lines in window 0.
+        assert!(engine.machine.sys.text.states[0].chars[5].y > engine.machine.sys.text.states[0].chars[0].y);
+    }
 }

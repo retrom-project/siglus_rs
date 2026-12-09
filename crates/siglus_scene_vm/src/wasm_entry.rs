@@ -42,9 +42,30 @@ pub fn start_siglus_from_directory(canvas_id: String, files_json: String) -> Res
     if file_count == 0 {
         return Err(JsValue::from_str("no Siglus files are registered"));
     }
-    if !vfs.exists("Gameexe.ini") && !vfs.exists("Gameexe.dat") && !vfs.exists("Scene.pck") {
+    let has_siglus_root = [
+        "Gameexe.ini",
+        "Gameexe.dat",
+        "GameexeEN.dat",
+        "GameexeZH.dat",
+        "GameexeZHTW.dat",
+        "GameexeDE.dat",
+        "GameexeES.dat",
+        "GameexeFR.dat",
+        "GameexeID.dat",
+        "Scene.pck",
+        "SceneEN.pck",
+        "SceneZH.pck",
+        "SceneZHTW.pck",
+        "SceneDE.pck",
+        "SceneES.pck",
+        "SceneFR.pck",
+        "SceneID.pck",
+    ]
+    .iter()
+    .any(|name| vfs.exists(name));
+    if !has_siglus_root {
         return Err(JsValue::from_str(
-            "selected directory does not look like a Siglus game root: missing Gameexe.ini/Gameexe.dat/Scene.pck",
+            "selected directory does not look like a Siglus game root: missing Gameexe.ini/Gameexe*.dat/Scene*.pck",
         ));
     }
 

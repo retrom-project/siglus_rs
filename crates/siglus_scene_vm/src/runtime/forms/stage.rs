@@ -313,18 +313,41 @@ fn insert_capture_image_id(
     Ok(ctx.images.insert_image(cap))
 }
 
+const TNM_SEL_ITEM_TYPE_OFF: i64 = 0;
+const TNM_SEL_ITEM_TYPE_ON: i64 = 1;
+
 fn parse_mwnd_selection_args(
     script_args: &[Value],
     rhs: Option<&Value>,
 ) -> Vec<MwndSelectionChoice> {
-    fn push_choice(out: &mut Vec<MwndSelectionChoice>, v: &Value) {
+    let mut out = Vec::new();
+    let mut last: Option<usize> = None;
+    let mut arg_no = 0i32;
+
+    let mut push_value = |v: &Value| {
+        if v.named_id().is_some() {
+            return;
+        }
         match v.unwrap_named() {
-            Value::Str(s) => out.push(MwndSelectionChoice {
-                text: s.clone(),
-                kind: 0,
-                color: 0,
-                ..MwndSelectionChoice::default()
-            }),
+            Value::Str(s) => {
+                out.push(MwndSelectionChoice {
+                    text: s.clone(),
+                    kind: TNM_SEL_ITEM_TYPE_ON,
+                    color: -1,
+                    ..MwndSelectionChoice::default()
+                });
+                last = Some(out.len() - 1);
+                arg_no = 0;
+            }
+            Value::Int(n) => {
+                if let Some(i) = last {
+                    match arg_no {
+                        1 => out[i].kind = *n,
+                        2 => out[i].color = *n,
+                        _ => {}
+                    }
+                }
+            }
             Value::List(items) if !items.is_empty() => {
                 let text = items
                     .first()
@@ -334,27 +357,153 @@ fn parse_mwnd_selection_args(
                 if text.is_empty() {
                     return;
                 }
-                let kind = items.get(1).and_then(Value::as_i64).unwrap_or(0);
-                let color = items.get(2).and_then(Value::as_i64).unwrap_or(0);
+                let kind = items
+                    .get(1)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(TNM_SEL_ITEM_TYPE_ON);
+                let color = items.get(2).and_then(Value::as_i64).unwrap_or(-1);
                 out.push(MwndSelectionChoice {
                     text,
                     kind,
                     color,
                     ..MwndSelectionChoice::default()
                 });
+                last = Some(out.len() - 1);
+                arg_no = 0;
             }
             _ => {}
         }
-    }
+        arg_no += 1;
+    };
 
-    let mut out = Vec::new();
-    if let Some(v) = rhs {
-        push_choice(&mut out, v);
-    }
-    for v in script_args {
-        push_choice(&mut out, v);
+    if script_args.is_empty() {
+        if let Some(v) = rhs {
+            push_value(v);
+        }
+    } else {
+        for v in script_args {
+            push_value(v);
+        }
     }
     out
+}
+
+fn layout_mwnd_selection_choices(
+    ctx: &CommandContext,
+    m: &MwndState,
+    close_mwnd: bool,
+    choices: &mut [MwndSelectionChoice],
+) {
+    let size = mwnd_current_moji_size(m);
+    let (space_x, space_y) = m.moji_space.unwrap_or((-1, 10));
+    let line_pitch = size.saturating_add(space_y).max(1);
+    let (default_moji_color, shadow_color_no, fuchi_color_no) = mwnd_resolved_color_nos(ctx, m);
+    let shadow_mode = ctx.effective_font_shadow_mode();
+    let (script_shadow, script_fuchi) = crate::text_render::font_shadow_mode_flags(shadow_mode);
+    let script_bold = ctx.effective_font_bold();
+    let profile = ctx.font_cache.layout_profile();
+
+    let mut cur_x = 0i64;
+    let mut cur_y = 0i64;
+    if !close_mwnd {
+        if m.vertical_writing {
+            let min_x = m
+                .message_pages
+                .iter()
+                .flat_map(|p| p.glyphs.iter())
+                .chain(m.glyphs.iter())
+                .filter(|g| !g.ruby)
+                .map(|g| g.x)
+                .min();
+            if let Some(x) = min_x {
+                cur_x = x.saturating_sub(line_pitch);
+            }
+        } else {
+            let max_y = m
+                .message_pages
+                .iter()
+                .flat_map(|p| p.glyphs.iter())
+                .chain(m.glyphs.iter())
+                .filter(|g| !g.ruby)
+                .map(|g| g.y.saturating_add(g.size.max(1)))
+                .max();
+            if let Some(y_end) = max_y {
+                cur_y = y_end.saturating_add(space_y.max(0));
+            }
+        }
+    }
+
+    for choice in choices.iter_mut() {
+        choice.glyphs.clear();
+        if choice.kind == TNM_SEL_ITEM_TYPE_OFF {
+            choice.pos = (0, 0);
+            choice.size = (0, 0);
+            continue;
+        }
+        choice.pos = (cur_x, cur_y);
+        let moji_color_no = if choice.color >= 0 {
+            choice.color
+        } else {
+            default_moji_color
+        };
+        let tokens = mwnd_text_tokens(&choice.text, profile);
+        let mut pen_x = cur_x;
+        let mut pen_y = cur_y;
+        let mut extent = 0i64;
+        for token in tokens {
+            let ch = token.ch;
+            if token.moji_type == 0 && matches!(ch, '\r' | '\n' | '\u{0007}') {
+                continue;
+            }
+            let cell = if token.moji_type == 0 && profile.uses_font_metrics(ch) {
+                ctx.font_cache.display_cell_width(ch, size)
+            } else if token.moji_type == 0 && profile.columns(ch) == 0 {
+                0
+            } else if token.moji_type == 0 && profile.columns(ch) == 1 {
+                (size / 2).max(1)
+            } else {
+                size
+            };
+            let glyph_color_no = if token.moji_type == 1 { 0 } else { moji_color_no };
+            choice.glyphs.push(MwndGlyphState {
+                moji_type: token.moji_type,
+                code: token.code,
+                ch,
+                x: pen_x.saturating_add(m.moji_rep_pos.0),
+                y: pen_y.saturating_add(m.moji_rep_pos.1),
+                size,
+                moji_color_no: glyph_color_no,
+                shadow_color_no,
+                fuchi_color_no,
+                shadow: script_shadow,
+                fuchi: script_fuchi,
+                bold: script_bold && token.moji_type == 0,
+                reveal_index: 0,
+                ruby: false,
+                appeared: true,
+                message_button: None,
+            });
+            let step = if cell == 0 {
+                0
+            } else {
+                cell.saturating_add(space_x)
+            };
+            if m.vertical_writing {
+                pen_y = pen_y.saturating_add(step);
+                extent = extent.saturating_add(step);
+            } else {
+                pen_x = pen_x.saturating_add(step);
+                extent = extent.saturating_add(step);
+            }
+        }
+        if m.vertical_writing {
+            choice.size = (size, extent.max(size));
+            cur_x = cur_x.saturating_sub(line_pitch);
+        } else {
+            choice.size = (extent.max(size), size);
+            cur_y = cur_y.saturating_add(line_pitch);
+        }
+    }
 }
 
 fn parse_stage_tail(stage: i64, tail: &[i32], elm_array: i32) -> Option<StageTarget> {
@@ -13721,6 +13870,10 @@ fn global_mwnd_op_from_global_op(op: i32) -> Option<i32> {
         constants::GLOBAL_SET_FACE => Some(constants::MWND_SET_FACE),
         constants::GLOBAL_REP_POS => Some(constants::MWND_REP_POS),
         constants::GLOBAL_MSGBTN => Some(constants::MWND_MSGBTN),
+        constants::GLOBAL_SEL => Some(constants::MWND_SEL),
+        constants::GLOBAL_SEL_CANCEL => Some(constants::MWND_SEL_CANCEL),
+        constants::GLOBAL_SELMSG => Some(constants::MWND_SELMSG),
+        constants::GLOBAL_SELMSG_CANCEL => Some(constants::MWND_SELMSG_CANCEL),
         _ => None,
     }
 }
@@ -13733,9 +13886,33 @@ pub fn dispatch_current_mwnd_global_op(
     let Some(mwnd_op) = global_mwnd_op_from_global_op(global_op) else {
         return false;
     };
-    let form_id = current_stage_form_id(ctx);
-    let stage_idx = ctx.globals.current_mwnd_stage_idx;
-    let mwnd_idx = ctx.globals.current_mwnd_no.unwrap_or(0);
+    let is_sel_mwnd = matches!(
+        global_op,
+        constants::GLOBAL_SEL | constants::GLOBAL_SEL_CANCEL
+    );
+    let target_element = if is_sel_mwnd {
+        &ctx.globals.current_sel_mwnd_element
+    } else {
+        &ctx.globals.current_mwnd_element
+    };
+    let form_id = if target_element.first() == Some(&super::codes::ELM_GLOBAL_EXCALL) {
+        normal_stage_form_id(ctx) ^ EXCALL_LOCAL_NS_XOR
+    } else {
+        current_stage_form_id(ctx)
+    };
+    let (stage_idx, mwnd_idx) = if is_sel_mwnd {
+        (
+            ctx.globals.current_sel_mwnd_stage_idx,
+            ctx.globals
+                .current_sel_mwnd_no
+                .unwrap_or_else(|| ctx.tables.mwnd_render.default_sel_mwnd_no.max(0) as usize),
+        )
+    } else {
+        (
+            ctx.globals.current_mwnd_stage_idx,
+            ctx.globals.current_mwnd_no.unwrap_or(0),
+        )
+    };
     let (al_id, ret_form) = prop_access::current_vm_meta(ctx);
     let rhs_owned = if al_id == Some(1) {
         script_args.first().cloned()
@@ -15443,17 +15620,24 @@ fn dispatch_mwnd_item_op(
             );
             ctx.ui.begin_mwnd_open(m.open_anime_type, m.open_anime_time);
 
-            let disp_item_count = choices.len();
+            layout_mwnd_selection_choices(ctx, m, close_mwnd, &mut choices);
+            let disp_item_count = choices
+                .iter()
+                .filter(|c| c.kind != TNM_SEL_ITEM_TYPE_OFF)
+                .count();
+            let initial_cursor = choices
+                .iter()
+                .position(|c| c.kind == TNM_SEL_ITEM_TYPE_ON)
+                .unwrap_or(0);
             m.selection = Some(MwndSelectionState {
                 choices,
                 disp_item_count,
-                cursor: 0,
+                cursor: initial_cursor,
                 cancel_enable,
                 close_mwnd,
                 result: 0,
             });
-            ctx.globals.focused_stage_mwnd =
-                Some((current_stage_form_id(ctx), stage_idx, mwnd_idx));
+            ctx.globals.focused_stage_mwnd = Some((form_id, stage_idx, mwnd_idx));
             // The return value is pushed by the runtime input bridge on decide/cancel.
             ctx.wait.wait_key();
             true
