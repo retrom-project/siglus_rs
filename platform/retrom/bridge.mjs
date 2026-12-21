@@ -1,5 +1,5 @@
 import {SiglusSaveStore} from "../wasm/siglus_save_store.js";
-import {projectView} from "./project.mjs";
+import {projectView, resolveOverlayFont} from "./project.mjs";
 
 export const abi = "siglus-host-v1";
 export async function create(options) {
@@ -49,9 +49,23 @@ export async function create(options) {
   try {
     // wasm-bindgen caches AudioContext while evaluating its module. Install
     // lifecycle tracking first, including for its temporary startup context.
-    const {default: init, RetromRenderer, RetromGame, RetromFramebufferGame, retrom_resource_key} = await import("./pkg/siglus_scene_vm.js");
+    const {
+      default: init,
+      RetromRenderer,
+      RetromGame,
+      RetromFramebufferGame,
+      retrom_resource_key,
+      launcherAddFont,
+      launcherClearFonts,
+    } = await import("./pkg/siglus_scene_vm.js");
     const wasm = await init({module_or_path: options.wasmURL});
-    const view = projectView(files, isSiglus ? language : "original", options.readFile);
+    const overlayRoots = Array.isArray(options.overlayRoots)
+      ? options.overlayRoots.filter(root => typeof root === "string" && root.trim().length > 0)
+      : [];
+    const overlayFontPath = typeof options.overlayFontPath === "string" && options.overlayFontPath.trim().length > 0
+      ? options.overlayFontPath.trim()
+      : null;
+    const view = projectView(files, isSiglus ? language : "original", options.readFile, overlayRoots);
     if (isSiglus && !view.exists("key.toml")) {
       let config = "override_string_encryption = \"mdl\"\n";
       const gameexeDat = [
@@ -97,6 +111,18 @@ export async function create(options) {
     } else {
       const ctx = canvas.getContext("2d", {alpha: false});
       if (!ctx) throw new Error("SIGLUS_CANVAS_2D_UNAVAILABLE");
+      launcherClearFonts?.();
+      if (overlayFontPath) {
+        const fontEntry = resolveOverlayFont(files, overlayRoots, overlayFontPath);
+        const fontBytes = new Uint8Array(fontEntry.sizeBytes);
+        for (let offset = 0; offset < fontBytes.length; offset += 256 * 1024) {
+          const length = Math.min(256 * 1024, fontBytes.length - offset);
+          const part = await options.readFile(fontEntry.path, offset, length);
+          if (part.length !== length) throw new Error("SIGLUS_FILE_TRUNCATED");
+          fontBytes.set(part, offset);
+        }
+        launcherAddFont?.(fontBytes);
+      }
       game = await RetromFramebufferGame.create(engine, options.nls ?? "auto");
       refreshProgress();
       let imageData = null;

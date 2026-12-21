@@ -1,17 +1,61 @@
+const OVERLAY_FONT_MAX_BYTES = 64 * 1024 * 1024;
+
 const normalize = path => {
   const parts = String(path).replaceAll("\\", "/").split("/").filter(p => p && p !== ".");
   if (parts.some(p => p === ".." || p.includes(":"))) throw new Error("SIGLUS_PROJECT_PATH_INVALID");
   return parts.join("/").replace(/[A-Z]/g, c => c.toLowerCase());
 };
 
+const isRetromPath = name => name.split("/").includes(".retrom");
+
+const normalizeOverlayRoots = overlayRoots => {
+  if (!Array.isArray(overlayRoots) || overlayRoots.length === 0) return [];
+  const roots = [];
+  for (const raw of overlayRoots) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const norm = normalize(raw);
+    if (!norm) throw new Error("SIGLUS_PROJECT_PATH_INVALID");
+    roots.push(`${norm}/`);
+  }
+  return roots;
+};
+
+export function resolveOverlayFont(files, overlayRoots, overlayFontPath) {
+  const prefixes = normalizeOverlayRoots(overlayRoots);
+  const normFont = normalize(overlayFontPath);
+  if (!normFont) throw new Error("SIGLUS_OVERLAY_FONT_INVALID");
+  if (!prefixes.some(prefix => normFont.startsWith(prefix))) {
+    throw new Error("SIGLUS_OVERLAY_FONT_OUTSIDE_OVERLAY");
+  }
+  const match = files.find(entry => normalize(entry.path) === normFont);
+  if (!match) throw new Error("SIGLUS_OVERLAY_FONT_MISSING");
+  if (!Number.isSafeInteger(match.sizeBytes) || match.sizeBytes < 1 || match.sizeBytes > OVERLAY_FONT_MAX_BYTES) {
+    throw new Error("SIGLUS_OVERLAY_FONT_SIZE_INVALID");
+  }
+  return {path: match.path, sizeBytes: match.sizeBytes};
+}
+
 // Only filenames and sizes live here. The embedding's Content I/O reader owns
 // all bytes, including after an explicit complete preload.
-export function projectView(files, language, readFile) {
+export function projectView(files, language, readFile, overlayRoots = []) {
+  const rawIndex = new Map();
   const index = new Map();
   for (const {path, sizeBytes} of files) {
     const name = normalize(path);
-    if (!name || index.has(name) || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) throw new Error("SIGLUS_PROJECT_INVALID");
-    index.set(name, {path, sizeBytes});
+    if (!name || rawIndex.has(name) || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) throw new Error("SIGLUS_PROJECT_INVALID");
+    const entry = {path, sizeBytes};
+    rawIndex.set(name, entry);
+    if (!isRetromPath(name)) {
+      index.set(name, entry);
+    }
+  }
+  for (const prefix of normalizeOverlayRoots(overlayRoots)) {
+    for (const [name, entry] of rawIndex) {
+      if (!name.startsWith(prefix)) continue;
+      const rel = name.slice(prefix.length);
+      if (!rel || isRetromPath(rel)) continue;
+      index.set(rel, entry);
+    }
   }
   const generated = new Map();
   if (language !== "original" && language !== "chs") throw new Error("SIGLUS_LANGUAGE_INVALID");
