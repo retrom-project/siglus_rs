@@ -133,6 +133,12 @@ pub fn launcher_add_font(bytes: &[u8]) {
     game_fs::add_host_font(bytes.to_vec());
 }
 
+/// Clears dynamically supplied per-session host fonts.
+#[wasm_bindgen(js_name = launcherClearFonts)]
+pub fn launcher_clear_fonts() {
+    game_fs::clear_host_fonts();
+}
+
 /// A RealLive or AVG32 game running in the page.
 #[wasm_bindgen]
 pub struct WebGame {

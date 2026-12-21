@@ -520,6 +520,13 @@ pub fn add_host_font_path(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// Clears all dynamically registered host fonts (for per-session overlay isolation).
+pub fn clear_host_fonts() {
+    if let Ok(mut fonts) = HOST_FONTS.lock() {
+        fonts.clear();
+    }
+}
+
 /// Fonts registered with [`add_host_font`], oldest first.
 pub fn host_fonts() -> Vec<std::sync::Arc<Vec<u8>>> {
     HOST_FONTS
