@@ -127,6 +127,10 @@ pub struct System {
     pub pcm_events: std::collections::BTreeMap<i32, crate::pcm_event::PcmEvent>,
     /// A polled button-object selection (`select_btnobjstart`).
     pub polled_buttons: Option<crate::select::PolledButtons>,
+    /// Active `.ARD` click-area map (`CURSORAREA_LOAD` / `CURSORAREA_GET`).
+    pub area_map: Option<crate::ard::AreaMap>,
+    /// Whether `.ARD` click-area queries are enabled (`CURSORAREA_ON` / `OFF`).
+    pub area_map_enabled: bool,
     pub sound: crate::sound::Sound,
     pub movie: Option<crate::movie::Movie>,
 }
@@ -229,6 +233,8 @@ impl System {
             fade_out_requested: false,
             selection: None,
             polled_buttons: None,
+            area_map: None,
+            area_map_enabled: true,
             pcm_events: Default::default(),
             remembered: Default::default(),
             mouse_area: None,

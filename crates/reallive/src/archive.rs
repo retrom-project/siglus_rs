@@ -46,6 +46,18 @@ pub struct Archive {
 impl Archive {
     /// Opens `SEEN.TXT` (it may be missing when only loose files exist).
     pub fn open(path: &Path, regname: &str, nls: Nls) -> Result<Self> {
+        Self::open_with_loose_dirs(path, &[], regname, nls)
+    }
+
+    /// Opens `SEEN.TXT` and overlays loose `SEENnnnn.TXT` (or `.CHS`) files
+    /// from both `path.parent()` and any additional configured `#FOLDNAME.TXT`
+    /// directories (later directories override earlier ones and packed entries).
+    pub fn open_with_loose_dirs(
+        path: &Path,
+        extra_loose_dirs: &[PathBuf],
+        regname: &str,
+        nls: Nls,
+    ) -> Result<Self> {
         let mut entries = BTreeMap::new();
         if game_fs::is_file(path) {
             let file_len = game_fs::file_len(path)
@@ -69,17 +81,26 @@ impl Archive {
                 }
             }
         }
+        let loose_ext = if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"))
+        {
+            ".CHS"
+        } else {
+            ".TXT"
+        };
+        let mut scan_dirs: Vec<PathBuf> = Vec::new();
         if let Some(directory) = path.parent() {
-            let loose_ext = if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"))
-            {
-                ".CHS"
-            } else {
-                ".TXT"
-            };
-            if let Ok(listing) = game_fs::read_dir(directory) {
+            scan_dirs.push(directory.to_path_buf());
+        }
+        for dir in extra_loose_dirs {
+            if !scan_dirs.iter().any(|existing| existing == dir) {
+                scan_dirs.push(dir.clone());
+            }
+        }
+        for directory in scan_dirs {
+            if let Ok(listing) = game_fs::read_dir(&directory) {
                 for entry in listing.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
                     if name.len() == 12
@@ -341,5 +362,26 @@ mod tests {
             derived.apply(&mut b);
             assert!(a == b, "derived key decodes differently");
         }
+    }
+
+    #[test]
+    fn loose_files_in_extra_foldname_dir_override_root_archive() {
+        let dir = std::env::temp_dir().join(format!("reallive-loose-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("TXT")).unwrap();
+        let packed_scene = crate::scenario::build(&[0x00], &[], &[]);
+        let loose_scene = crate::scenario::build(&[0x00, 0x00], &[], &[]);
+        let seen_path = dir.join("SEEN.TXT");
+        std::fs::write(&seen_path, build(&[(500, packed_scene.clone())])).unwrap();
+        std::fs::write(dir.join("TXT/SEEN0500.TXT"), &loose_scene).unwrap();
+
+        let without_extra = Archive::open(&seen_path, "", Nls::Sjis).unwrap();
+        assert_eq!(without_extra.raw(500).unwrap(), packed_scene);
+
+        let with_extra =
+            Archive::open_with_loose_dirs(&seen_path, &[dir.join("TXT")], "", Nls::Gbk).unwrap();
+        assert_eq!(with_extra.raw(500).unwrap(), loose_scene);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

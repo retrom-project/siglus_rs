@@ -117,6 +117,17 @@ fn find_gameexe_ini(root: &Path, explicit_nls: Option<Nls>) -> Option<PathBuf> {
     })
 }
 
+/// Returns the `#FOLDNAME.TXT` folder directory when it exists under `root`.
+fn configured_txt_dir(root: &Path, gameexe: &Gameexe) -> Option<PathBuf> {
+    let entry = gameexe.get("FOLDNAME.TXT")?;
+    let folder = entry.strs().first().copied().unwrap_or("");
+    if folder.is_empty() {
+        return None;
+    }
+    let dir = find_case_insensitive(root, folder)?;
+    game_fs::is_dir(&dir).then_some(dir)
+}
+
 /// `SEEN.CHS` / `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the
 /// game root is the usual fallback. When `explicit_nls` is not explicitly
 /// Shift-JIS, `SEEN.CHS` (used by Simplified Chinese patches) is preferred
@@ -196,7 +207,8 @@ impl Engine {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"));
         let regname = gameexe.str("REGNAME").unwrap_or("").to_owned();
-        let mut archive = Archive::open(&seen, &regname, configured)?;
+        let extra_loose_dirs: Vec<PathBuf> = configured_txt_dir(&root, &gameexe).into_iter().collect();
+        let mut archive = Archive::open_with_loose_dirs(&seen, &extra_loose_dirs, &regname, configured)?;
         let nls = match options.nls {
             Some(nls) => nls,
             None => archive.probable_encoding().unwrap_or(if is_chs_archive || is_gbk_ini {
@@ -206,7 +218,7 @@ impl Engine {
             }),
         };
         let gameexe = if nls != configured {
-            archive = Archive::open(&seen, &regname, nls)?;
+            archive = Archive::open_with_loose_dirs(&seen, &extra_loose_dirs, &regname, nls)?;
             Gameexe::open(&ini, nls)?
         } else {
             gameexe
