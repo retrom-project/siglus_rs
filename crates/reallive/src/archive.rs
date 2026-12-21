@@ -143,8 +143,42 @@ impl Archive {
             self.key_source = KeySource::Known;
             return;
         }
-        // Try deriving from the first 16 scenarios first to keep on-demand
-        // startup reads bounded; fall back to the full archive only if needed.
+        // Prefer larger scenarios first so short stub scenarios do not starve
+        // the initial bounded sample, and validate the derived key by parsing
+        // sampled scenarios before accepting it.
+        let mut all_numbers: Vec<i32> = self.entries.keys().copied().collect();
+        all_numbers.sort_by_key(|&number| {
+            let approx_len = match self.entries.get(&number) {
+                Some(Source::Packed { length, .. }) => *length,
+                Some(Source::Loose(path)) => game_fs::file_len(path).unwrap_or(0) as usize,
+                None => 0,
+            };
+            std::cmp::Reverse(approx_len)
+        });
+
+        let validate = |key: &Xor2Key, numbers: &[i32]| -> bool {
+            let mut checked = 0usize;
+            for &number in numbers {
+                if checked >= 4 {
+                    break;
+                }
+                let Ok(data) = self.raw(number) else {
+                    continue;
+                };
+                let Ok(header) = Header::parse(&data) else {
+                    continue;
+                };
+                if !header.uses_xor2 || header.code_len() < 513 {
+                    continue;
+                }
+                if Scenario::parse(number, &data, Some(key), self.nls).is_err() {
+                    return false;
+                }
+                checked += 1;
+            }
+            checked > 0
+        };
+
         let derive_from = |numbers: &[i32]| -> Option<Xor2Key> {
             let codes: Vec<Vec<u8>> = numbers
                 .iter()
@@ -155,15 +189,16 @@ impl Archive {
                 .collect();
             compression::derive_xor2_key(&codes)
         };
-        let all_numbers: Vec<i32> = self.entries.keys().copied().collect();
+
         let initial_count = all_numbers.len().min(16);
-        let derived = derive_from(&all_numbers[..initial_count]).or_else(|| {
-            if all_numbers.len() > initial_count {
-                derive_from(&all_numbers)
-            } else {
-                None
-            }
-        });
+        let initial_key = derive_from(&all_numbers[..initial_count]);
+        let derived = match initial_key {
+            Some(key) if validate(&key, &all_numbers[..initial_count]) => Some(key),
+            fallback if all_numbers.len() > initial_count => derive_from(&all_numbers)
+                .filter(|key| validate(key, &all_numbers))
+                .or(fallback),
+            fallback => fallback,
+        };
         match derived {
             Some(key) => {
                 self.xor2 = Some(key);

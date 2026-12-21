@@ -209,17 +209,22 @@ pub fn compress_literal(data: &[u8]) -> Vec<u8> {
 /// Recovers an unknown second-level key from the first-level-decompressed
 /// code of many scenarios.
 ///
-/// The key covers a fixed range of every scenario (starting at byte 256),
-/// so each byte position is XORed with the same value in every file. The
-/// part of each file past that range is plain bytecode, whose byte
-/// distribution is very uneven (`$`, `#`, `\xff`, `\0`, text lead bytes).
-/// For every position the XOR value that makes the samples of all files
-/// look most like that distribution is chosen; positions whose best value
-/// is 0 are unencrypted. Returns `None` when too few scenarios are long
-/// enough for a reliable estimate.
+/// RealLive second-level XOR keys have a 16-byte period starting at byte
+/// 256, most commonly a single 257-byte segment (`256..513`), or 128-byte
+/// aligned segments followed by a tail (`256..384`, `384..512`, `512..528`,
+/// `528..641`, as in Little Busters! EX).
+///
+/// The unencrypted tail past the XOR2 region is plain bytecode whose byte
+/// distribution is strongly skewed (`$`, `#`, `\xff`, `\0`, text lead
+/// bytes). Pooling log-likelihood scores modulo 16 across aligned blocks
+/// yields 7x-16x more samples per key byte than independent per-position
+/// scoring, recovering both standard 257-byte keys and multi-segment keys
+/// accurately from as few as 16 scenarios.
 pub fn derive_xor2_key(codes: &[Vec<u8>]) -> Option<Xor2Key> {
     const START: usize = 256;
     const END: usize = 1024;
+    const BLOCK: usize = 128;
+
     // Background distribution from the unencrypted tails.
     let mut counts = [1.0f64; 256];
     for code in codes {
@@ -227,73 +232,223 @@ pub fn derive_xor2_key(codes: &[Vec<u8>]) -> Option<Xor2Key> {
             counts[usize::from(byte)] += 1.0;
         }
     }
-    let total: f64 = counts.iter().sum();
+    let mut total: f64 = counts.iter().sum();
     if total < 10_000.0 {
-        return None;
+        // Fallback for archives with shorter scenarios: sample past byte 641.
+        counts = [1.0f64; 256];
+        for code in codes {
+            for &byte in code.iter().skip(641) {
+                counts[usize::from(byte)] += 1.0;
+            }
+        }
+        total = counts.iter().sum();
+        if total < 4_000.0 {
+            return None;
+        }
     }
     let log_p: Vec<f64> = counts.iter().map(|count| (count / total).ln()).collect();
-    let mut xor = vec![0u8; END - START];
-    let mut any = false;
-    for position in START..END {
-        let samples: Vec<u8> = codes
-            .iter()
-            .filter_map(|code| code.get(position).copied())
-            .collect();
-        if samples.len() < 16 {
-            break;
+
+    let best_lane_xor = |start: usize, end: usize, lane: usize| -> Option<(u8, f64, usize)> {
+        let mut hist = [0u32; 256];
+        let mut sample_count = 0usize;
+        let mut pos = start + lane;
+        while pos < end {
+            for code in codes {
+                if let Some(&byte) = code.get(pos) {
+                    hist[usize::from(byte)] += 1;
+                    sample_count += 1;
+                }
+            }
+            pos += 16;
+        }
+        if sample_count < 8 {
+            return None;
         }
         let score = |x: u8| -> f64 {
-            samples
-                .iter()
-                .map(|&byte| log_p[usize::from(byte ^ x)])
-                .sum()
+            let mut s = 0.0;
+            for (b, &c) in hist.iter().enumerate() {
+                if c != 0 {
+                    s += f64::from(c) * log_p[b ^ usize::from(x)];
+                }
+            }
+            s
         };
+        let zero_score = score(0);
         let (best, best_score) = (0..=255u8)
             .map(|x| (x, score(x)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .expect("256 candidates");
-        // Prefer "not encrypted" unless another value is clearly better.
-        if best != 0 && best_score - score(0) > samples.len() as f64 * 0.5 {
-            xor[position - START] = best;
-            any = true;
-        }
-    }
-    if !any {
-        return None;
-    }
-    // Smooth with the key's 16-byte period: an isolated disagreement with
-    // both neighbours one period away is almost certainly noise.
-    for i in 16..xor.len().saturating_sub(16) {
-        if xor[i - 16] == xor[i + 16] && xor[i] != xor[i - 16] {
-            xor[i] = xor[i - 16];
-        }
-    }
-    // Pack runs of 16-periodic bytes into segments.
-    let mut segments = Vec::new();
-    let mut i = 0;
-    while i < xor.len() {
-        if xor[i] == 0 && (i + 16 >= xor.len() || xor[i + 16] == 0) {
-            i += 1;
-            continue;
-        }
-        let start = i;
+        Some((best, best_score - zero_score, sample_count))
+    };
+
+    let derive_range_key = |start: usize, end: usize| -> Option<([u8; 16], f64, usize)> {
         let mut key = [0u8; 16];
-        for (k, slot) in key.iter_mut().enumerate() {
-            *slot = xor.get(start + k).copied().unwrap_or(0);
+        let mut total_gain = 0.0;
+        let mut total_samples = 0usize;
+        for (lane, slot) in key.iter_mut().enumerate() {
+            let (best, gain, count) = best_lane_xor(start, end, lane)?;
+            *slot = best;
+            total_gain += gain;
+            total_samples += count;
         }
-        let mut end = start;
-        while end < xor.len() && xor[end] == key[(end - start) % 16] {
-            end += 1;
+        if total_samples == 0 || key == [0u8; 16] {
+            return None;
         }
-        // Trailing positions that are plain zero bytes of the key are
-        // indistinguishable from unencrypted ones; that is harmless.
-        segments.push(XorSegment {
-            key,
-            offset: START + start,
-            length: end - start,
-        });
-        i = end.max(start + 1);
+        // Require a clear per-byte log-likelihood improvement over unencrypted.
+        if total_gain > total_samples as f64 * 0.35 {
+            Some((key, total_gain, total_samples))
+        } else {
+            None
+        }
+    };
+
+    let pos_score_diff = |pos: usize, cand: u8, baseline: u8| -> Option<(f64, usize)> {
+        let mut diff = 0.0;
+        let mut count = 0usize;
+        for code in codes {
+            if let Some(&byte) = code.get(pos) {
+                diff += log_p[usize::from(byte ^ cand)] - log_p[usize::from(byte ^ baseline)];
+                count += 1;
+            }
+        }
+        (count >= 8).then_some((diff, count))
+    };
+
+    // First 128-byte block [256..384) must be encrypted for any XOR2 archive.
+    let (key0, _, _) = derive_range_key(START, START + BLOCK)?;
+    let block1 = derive_range_key(START + BLOCK, START + 2 * BLOCK);
+
+    // Common case: single 16-byte key covering [256..512) (and usually byte 512 = 257 bytes).
+    if let Some((key1, _, _)) = block1
+        && key1 == key0
+    {
+        // Re-derive pooled across the full 257-byte span [256..513) for maximum precision.
+        let pooled_key = derive_range_key(START, START + 257)
+            .map(|(k, _, _)| k)
+            .unwrap_or(key0);
+
+        // Check if encryption continues past byte 512 (i.e. [513..528) or [528..640)).
+        let tail_528 = derive_range_key(528, 641);
+        let tail_513_encrypted = {
+            let mut gain = 0.0;
+            let mut samples = 0usize;
+            for pos in 513..528 {
+                if let Some((best, g, n)) = best_lane_xor(pos, pos + 1, 0) {
+                    if best != 0 {
+                        gain += g;
+                    }
+                    samples += n;
+                }
+            }
+            samples > 0 && gain > samples as f64 * 0.45
+        };
+
+        if tail_528.is_none() && !tail_513_encrypted {
+            // Standard RealLive single-segment 257-byte XOR2 key.
+            return Some(Xor2Key::single(pooled_key));
+        }
     }
+
+    // Multi-segment or non-standard length layout (e.g. Little Busters! EX:
+    // 256..384, 384..512, 512..528, 528..641).
+    let mut segments: Vec<XorSegment> = Vec::new();
+    let push_or_merge = |segments: &mut Vec<XorSegment>, seg: XorSegment| {
+        if let Some(last) = segments.last_mut()
+            && last.offset + last.length == seg.offset
+            && last.length % 16 == 0
+            && last.key == seg.key
+        {
+            last.length += seg.length;
+        } else {
+            segments.push(seg);
+        }
+    };
+
+    push_or_merge(
+        &mut segments,
+        XorSegment {
+            key: key0,
+            offset: START,
+            length: BLOCK,
+        },
+    );
+
+    if let Some((key1, _, _)) = block1 {
+        push_or_merge(
+            &mut segments,
+            XorSegment {
+                key: key1,
+                offset: START + BLOCK,
+                length: BLOCK,
+            },
+        );
+    } else {
+        // Only [256..384) encrypted; check whether byte 384 is also XORed with key0[0].
+        if let Some((diff, count)) = pos_score_diff(START + BLOCK, key0[0], 0)
+            && diff > count as f64 * 0.35
+        {
+            segments[0].length += 1;
+        }
+        return Some(Xor2Key { segments });
+    }
+
+    // Check tail starting at 512: either [512..528) + [528..641) (LB!EX layout)
+    // or continuing 128-byte blocks.
+    if let Some((key3, _, _)) = derive_range_key(528, 641) {
+        // Derive the 16-byte transition [512..528), anchoring to `key3` unless
+        // a byte position strongly prefers a distinct XOR value (like LB!EX byte 512).
+        let mut key2 = key3;
+        for (lane, slot) in key2.iter_mut().enumerate() {
+            if let Some((best, _, _)) = best_lane_xor(512 + lane, 512 + lane + 1, 0)
+                && best != key3[lane]
+                && let Some((diff, count)) = pos_score_diff(512 + lane, best, key3[lane])
+                && diff > count as f64 * 0.45
+            {
+                *slot = best;
+            }
+        }
+        push_or_merge(
+            &mut segments,
+            XorSegment {
+                key: key2,
+                offset: 512,
+                length: 16,
+            },
+        );
+        push_or_merge(
+            &mut segments,
+            XorSegment {
+                key: key3,
+                offset: 528,
+                length: 113,
+            },
+        );
+        // Check any further 128-byte blocks up to END.
+        let mut cursor = 640;
+        while cursor + BLOCK <= END {
+            if let Some((k, _, _)) = derive_range_key(cursor, cursor + BLOCK) {
+                if segments.last().is_some_and(|s| s.offset + s.length == 641) {
+                    segments.last_mut().expect("last").length -= 1;
+                }
+                push_or_merge(
+                    &mut segments,
+                    XorSegment {
+                        key: k,
+                        offset: cursor,
+                        length: BLOCK,
+                    },
+                );
+                cursor += BLOCK;
+            } else {
+                break;
+            }
+        }
+    } else if let Some((diff, count)) = pos_score_diff(512, segments.last().expect("seg").key[0], 0)
+        && diff > count as f64 * 0.35
+    {
+        segments.last_mut().expect("seg").length += 1;
+    }
+
     Some(Xor2Key { segments })
 }
 
@@ -344,6 +499,63 @@ mod tests {
             })
             .collect();
         let derived = derive_xor2_key(&codes).unwrap();
+        let mut probe = vec![0u8; 1024];
+        key.apply(&mut probe);
+        let mut again = vec![0u8; 1024];
+        derived.apply(&mut again);
+        assert_eq!(probe, again);
+    }
+
+    #[test]
+    fn derives_single_key_from_small_sample_with_short_stubs_and_zero_byte() {
+        let mut state = 0x5eed_cafeu32;
+        let mut random = move || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) as u8
+        };
+        let alphabet = b"$\xff\x00\x00\x00\x00#\x01\x02\n\x0a@$$$\x82\x82\xa0\xa9(),";
+        let key = Xor2Key::single([
+            0xb5, 0x0d, 0x8c, 0x7e, 0x9f, 0x7d, 0x63, 0x58, 0xce, 0x00, 0xba, 0x7c, 0x2b, 0x5e,
+            0xb4, 0xc7,
+        ]);
+        let mut codes: Vec<Vec<u8>> = (0..16)
+            .map(|i| {
+                let len = if i == 1 { 358 } else { 2400 };
+                let mut code: Vec<u8> = (0..len)
+                    .map(|_| alphabet[usize::from(random()) % alphabet.len()])
+                    .collect();
+                key.apply(&mut code);
+                code
+            })
+            .collect();
+        let derived = derive_xor2_key(&codes).expect("derived key");
+        assert_eq!(derived, key);
+        // Also verify unencrypted bytecode returns None.
+        for code in &mut codes {
+            key.apply(code);
+        }
+        assert!(derive_xor2_key(&codes).is_none());
+    }
+
+    #[test]
+    fn derives_multi_segment_key_like_little_busters_ex() {
+        let mut state = 987654321u32;
+        let mut random = move || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) as u8
+        };
+        let alphabet = b"$\xff\x00\x00\x00\x00#\x01\x02\n\x0a@$$$\x82\x82\xa0\xa9(),";
+        let key = known_xor2_key("KEY\\リトルバスターズ！ＥＸ").unwrap();
+        let codes: Vec<Vec<u8>> = (0..64)
+            .map(|_| {
+                let mut code: Vec<u8> = (0..3000)
+                    .map(|_| alphabet[usize::from(random()) % alphabet.len()])
+                    .collect();
+                key.apply(&mut code);
+                code
+            })
+            .collect();
+        let derived = derive_xor2_key(&codes).expect("derived multi-segment key");
         let mut probe = vec![0u8; 1024];
         key.apply(&mut probe);
         let mut again = vec![0u8; 1024];

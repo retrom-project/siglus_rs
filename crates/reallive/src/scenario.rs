@@ -52,6 +52,10 @@ fn i32_at(data: &[u8], offset: usize) -> Result<i32> {
 }
 
 impl Header {
+    pub fn code_len(&self) -> usize {
+        self.code_len
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < HEADER_SIZE {
             bail!("reallive: not a RealLive scenario ({} bytes)", data.len());

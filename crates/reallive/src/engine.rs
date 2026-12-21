@@ -63,10 +63,26 @@ fn find_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
-/// Locates `Gameexe.ini` or a renamed root `*.ini` containing `#`-directives.
-fn find_gameexe_ini(root: &Path) -> Option<PathBuf> {
+/// Locates `Gameexe.ini` (or localized `Gameexe.gbk` / `Gameexe.chs` when
+/// Shift-JIS is not forced) or a renamed root `*.ini` containing `#`-directives.
+fn find_gameexe_ini(root: &Path, explicit_nls: Option<Nls>) -> Option<PathBuf> {
+    let prefer_localized = explicit_nls != Some(Nls::Sjis);
+    if prefer_localized {
+        for localized in ["Gameexe.gbk", "Gameexe.chs"] {
+            if let Some(found) = find_case_insensitive(root, localized) {
+                return Some(found);
+            }
+        }
+    }
     if let Some(exact) = find_case_insensitive(root, "Gameexe.ini") {
         return Some(exact);
+    }
+    if !prefer_localized {
+        for localized in ["Gameexe.gbk", "Gameexe.chs"] {
+            if let Some(found) = find_case_insensitive(root, localized) {
+                return Some(found);
+            }
+        }
     }
     let mut candidates: Vec<PathBuf> = game_fs::read_dir(root)
         .ok()?
@@ -161,9 +177,17 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     pub fn open(options: EngineOptions) -> Result<Self> {
         let root = options.root.clone();
-        let ini = find_gameexe_ini(&root)
+        let ini = find_gameexe_ini(&root, options.nls)
             .with_context(|| format!("reallive: no Gameexe.ini in {}", root.display()))?;
-        let configured = options.nls.unwrap_or_default();
+        let is_gbk_ini = ini
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("gbk") || ext.eq_ignore_ascii_case("chs")
+            });
+        let configured = options
+            .nls
+            .unwrap_or(if is_gbk_ini { Nls::Gbk } else { Nls::Sjis });
         let gameexe = Gameexe::open(&ini, configured)?;
         let seen = find_archive(&root, &gameexe, options.nls)
             .with_context(|| format!("reallive: no SEEN.TXT under {}", root.display()))?;
@@ -175,9 +199,11 @@ impl Engine {
         let mut archive = Archive::open(&seen, &regname, configured)?;
         let nls = match options.nls {
             Some(nls) => nls,
-            None => archive
-                .probable_encoding()
-                .unwrap_or(if is_chs_archive { Nls::Gbk } else { configured }),
+            None => archive.probable_encoding().unwrap_or(if is_chs_archive || is_gbk_ini {
+                Nls::Gbk
+            } else {
+                configured
+            }),
         };
         let gameexe = if nls != configured {
             archive = Archive::open(&seen, &regname, nls)?;
