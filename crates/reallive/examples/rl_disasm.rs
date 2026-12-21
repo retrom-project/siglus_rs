@@ -14,6 +14,10 @@ fn main() -> Result<()> {
         .context("usage: rl_disasm <SEEN.TXT> [scene] [--quiet]")?;
     let rest: Vec<String> = args.collect();
     let quiet = rest.iter().any(|arg| arg == "--quiet");
+    let nls = rest
+        .windows(2)
+        .find_map(|w| (w[0] == "--nls").then(|| w[1].parse::<Nls>().ok()).flatten())
+        .unwrap_or(Nls::Sjis);
     let only: Option<i32> = rest.iter().find_map(|arg| arg.parse().ok());
     let seen: &std::path::Path = path.as_ref();
     // The second-level key is chosen by `#REGNAME` when a Gameexe.ini is
@@ -23,10 +27,10 @@ fn main() -> Result<()> {
         .flatten()
         .map(|dir| dir.join("Gameexe.ini"))
         .find(|ini| ini.is_file())
-        .and_then(|ini| reallive::Gameexe::open(&ini, Nls::Sjis).ok())
+        .and_then(|ini| reallive::Gameexe::open(&ini, nls).ok())
         .and_then(|exe| exe.str("REGNAME").map(str::to_owned))
         .unwrap_or_default();
-    let archive = Archive::open(seen, &regname, Nls::Sjis)?;
+    let archive = Archive::open(seen, &regname, nls)?;
     eprintln!("key: {:?}", archive.key_source);
     let mut failures = 0;
     let numbers: Vec<i32> = archive.numbers().collect();
