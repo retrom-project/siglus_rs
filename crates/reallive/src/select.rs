@@ -100,6 +100,12 @@ pub struct ButtonStyle {
     pub name: Option<String>,
     pub back: Option<String>,
     pub moji_size: i32,
+    pub moji_rep_x: i32,
+    pub moji_pos_rep: (i32, i32),
+    /// 0 left-aligned, 1 centered (default), 2 right-aligned.
+    pub moji_pos_mod: i32,
+    pub moji_dark: i32,
+    pub moji_shadow: bool,
     pub default_colour: i32,
     pub select_colour: i32,
     /// (pattern, dx, dy) for normal, highlighted, pushed, disabled.
@@ -291,10 +297,22 @@ fn button_style(sys: &mut System, set: i32) -> (ButtonStyle, (i32, i32), (i32, i
         select_colour = default_colour;
     }
     let centering = pair("CENTERING");
+    let moji_size_vals = exe.ints(&key("MOJISIZE"));
+    let moji_size = moji_size_vals.first().copied().unwrap_or(24).max(1);
+    let moji_rep_x = moji_size_vals.get(1).copied().unwrap_or(0);
+    let moji_pos_rep = pair("MOJIPOSREP");
+    let moji_pos_mod = exe.int(&key("MOJIPOSMOD")).unwrap_or(1);
+    let moji_dark = exe.int(&key("MOJIDARK")).unwrap_or(0).clamp(0, 255);
+    let moji_shadow = exe.int(&key("MOJISHADOW")).unwrap_or(1) != 0;
     let style = ButtonStyle {
         name: named("NAME"),
         back: named("BACK"),
-        moji_size: exe.int(&key("MOJISIZE")).unwrap_or(24).max(1),
+        moji_size,
+        moji_rep_x,
+        moji_pos_rep,
+        moji_pos_mod,
+        moji_dark,
+        moji_shadow,
         default_colour,
         select_colour,
         frames: [
@@ -314,14 +332,18 @@ fn button_style(sys: &mut System, set: i32) -> (ButtonStyle, (i32, i32), (i32, i
 
 fn lay_out_buttons(sys: &mut System, set: i32, choices: Vec<Choice>) -> (ButtonStyle, Vec<Item>) {
     let (style, base, rep, centre) = button_style(sys, set);
+    let pattern = style.frames[0].0;
     let size = style
-        .back
+        .name
         .as_deref()
         .and_then(|name| textout::load_named(sys, name))
-        .map(|image| (image.width(), image.height()))
+        .map(|image| {
+            let region = image.region(pattern);
+            (region.width(), region.height())
+        })
         .or_else(|| {
-            let image = textout::load_named(sys, style.name.as_deref()?)?;
-            let region = image.region(style.frames[0].0);
+            let image = textout::load_named(sys, style.back.as_deref()?)?;
+            let region = image.region(pattern);
             Some((region.width(), region.height()))
         })
         .unwrap_or((style.moji_size * 12, style.moji_size * 3 / 2));
@@ -578,34 +600,65 @@ pub fn draw_buttons(sys: &mut System, frame: &mut Surface) {
         } else {
             0
         };
+        let (pattern, dx, dy) = style.frames[state];
         if let Some(back) = &back {
-            textout::draw_backing(frame, r, Some(&back.surface), attr, 255);
+            let region = back.region(pattern);
+            let mask_rect = Rect::from_corners(region.x1, region.y1, region.x2, region.y2);
+            textout::draw_backing_region(
+                frame,
+                Rect::new(r.x + dx, r.y + dy, mask_rect.w, mask_rect.h),
+                Some((&back.surface, mask_rect)),
+                attr,
+                255,
+            );
         }
         if let Some(name) = &name {
-            let (pattern, dx, dy) = style.frames[state];
             textout::draw_image(frame, name, pattern, r.x + dx, r.y + dy, 255);
         } else if back.is_none() {
-            textout::draw_backing(frame, r, None, attr, 255);
+            textout::draw_backing(
+                frame,
+                Rect::new(r.x + dx, r.y + dy, r.w, r.h),
+                None,
+                attr,
+                255,
+            );
         }
         let colour_index = match item.choice.colour {
             Some(colour) if !highlighted || !item.choice.enabled => colour,
             _ if highlighted => style.select_colour,
             _ => style.default_colour,
         };
-        let colour = textout::colour_index(sys, colour_index);
-        let shadow = textout::colour_index(sys, 255);
+        let mut colour = textout::colour_index(sys, colour_index);
+        if !item.choice.enabled {
+            colour = colour.map(|c| c / 2);
+        } else if style.moji_dark > 0 && !highlighted && selection.highlighted.is_some() {
+            let keep = (255 - style.moji_dark.min(200)) as u32;
+            colour = colour.map(|c| (u32::from(c) * keep / 255) as u8);
+        }
+        let shadow = style.moji_shadow.then(|| textout::colour_index(sys, 255));
         let size = style.moji_size;
+        let cell = (size + style.moji_rep_x).max(1);
         let width: i32 = item
             .choice
             .text
             .chars()
-            .map(|c| cell_width(c) as i32 * size / 2)
+            .map(|c| cell_width(c) as i32 * cell / 2)
             .sum();
-        let mut x = r.x + (r.w - width) / 2;
-        let y = r.y + (r.h - size) / 2;
+        let mut x = match style.moji_pos_mod {
+            0 => r.x + dx + style.moji_pos_rep.0,
+            2 => r.x + dx + r.w - width - style.moji_pos_rep.0,
+            _ => r.x + dx + (r.w - width) / 2 + style.moji_pos_rep.0,
+        };
+        let y = r.y
+            + dy
+            + if style.moji_pos_rep.1 != 0 {
+                style.moji_pos_rep.1
+            } else {
+                (r.h - size) / 2
+            };
         for c in item.choice.text.chars() {
-            textout::draw_glyph(frame, sys, c, x, y, size, colour, Some(shadow), 255);
-            x += cell_width(c) as i32 * size / 2;
+            textout::draw_glyph(frame, sys, c, x, y, size, colour, shadow, 255);
+            x += cell_width(c) as i32 * cell / 2;
         }
     }
 }
@@ -1166,5 +1219,103 @@ mod tests {
         sys.input.push(InputEvent::Press(Button::Left));
         sys.input.push(InputEvent::Release(Button::Left));
         assert_eq!(selection.step(&mut sys), Step::Chosen(1));
+    }
+
+    #[test]
+    fn multiregion_selbtn_back_uses_active_region_size_and_clips_mask() {
+        let exe = crate::gameexe::Gameexe::parse(
+            "#SCREENSIZE_MOD=999\n#SCREENSIZE_X=400\n#SCREENSIZE_Y=300\n\
+             #WINDOW_ATTR=0,0,0,200,0\n\
+             #SELBTN.000.NAME=\"btn\"\n#SELBTN.000.BACK=\"btnb\"\n\
+             #SELBTN.000.BASEPOS=0,0\n#SELBTN.000.REPPOS=0,60\n\
+             #SELBTN.000.CENTERING=1,1\n#SELBTN.000.MOJISIZE=20\n\
+             #SELBTN.000.MOJIPOSREP=0,15\n#SELBTN.000.MOJIPOSMOD=1\n\
+             #SELBTN.000.NORMAL=0,0,0,255,0\n#SELBTN.000.SELECT=1,0,0,255,0\n",
+        );
+        let mut sys = System::new(
+            std::rc::Rc::new(exe),
+            std::path::PathBuf::new(),
+            crate::system::SystemOptions {
+                virtual_clock: true,
+                audio: false,
+                persist: false,
+                save_dir: None,
+                nls: crate::nls::Nls::Sjis,
+                fonts: false,
+            },
+        );
+        // Two-region 200x100 button & backing sheets (each region is 200x50).
+        let regions = vec![
+            crate::image::Region {
+                x1: 0,
+                y1: 0,
+                x2: 199,
+                y2: 49,
+                origin_x: 0,
+                origin_y: 0,
+            },
+            crate::image::Region {
+                x1: 0,
+                y1: 50,
+                x2: 199,
+                y2: 99,
+                origin_x: 0,
+                origin_y: 0,
+            },
+        ];
+        let mut btn = crate::image::Image::new(200, 100);
+        btn.regions = regions.clone();
+        let mut btnb = crate::image::Image::new(200, 100);
+        btnb.regions = regions;
+        // Fill both regions of backing mask with alpha=255.
+        for px in btnb.surface.rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        sys.gfx.images.insert("btn".into(), std::rc::Rc::new(btn));
+        sys.gfx.images.insert("btnb".into(), std::rc::Rc::new(btnb));
+
+        let choices = vec![
+            Choice {
+                index: 0,
+                text: "One".into(),
+                enabled: true,
+                blank: false,
+                colour: None,
+            },
+            Choice {
+                index: 1,
+                text: "Two".into(),
+                enabled: true,
+                blank: false,
+                colour: None,
+            },
+        ];
+        let (style, items) = lay_out_buttons(&mut sys, 0, choices);
+        assert_eq!(items.len(), 2);
+        // Must use single-region height (50), not full spritesheet height (100).
+        assert_eq!(items[0].rect.w, 200);
+        assert_eq!(items[0].rect.h, 50);
+        assert_eq!(items[1].rect.y - items[0].rect.y, 60);
+
+        sys.selection = Some(Selection {
+            layout: Layout::Buttons(style),
+            items: items.clone(),
+            highlighted: Some(0),
+            pressed: None,
+        });
+        let mut frame = Surface::new(sys.gfx.width, sys.gfx.height);
+        frame.fill(frame.rect(), [200, 200, 200, 255], 255);
+        draw_buttons(&mut sys, &mut frame);
+
+        // Interior of button 0 and button 1 must be darkened by backing mask.
+        let sample_x = items[0].rect.x + 20;
+        let p0 = frame.pixel(sample_x, items[0].rect.y + 25);
+        let p1 = frame.pixel(sample_x, items[1].rect.y + 25);
+        assert!(p0[0] < 150, "button 0 interior not darkened: p0={p0:?}");
+        assert!(p1[0] < 150, "button 1 interior not darkened: p1={p1:?}");
+        // Gap between button 0 and button 1 (5px below button 0) and area below
+        // button 1 (phantom 3rd box region) must remain completely untouched.
+        assert_eq!(frame.pixel(sample_x, items[0].rect.bottom() + 4)[0], 200);
+        assert_eq!(frame.pixel(sample_x, items[1].rect.bottom() + 10)[0], 200);
     }
 }

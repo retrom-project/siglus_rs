@@ -218,8 +218,14 @@ fn geometry_with_waku(sys: &mut System, index: usize) -> (Geometry, Waku) {
     };
     let size = match (&frame.main, &frame.back) {
         _ if frame.type4 => (tw + left + right, th + top + bottom),
-        (Some(main), _) => (main.width(), main.height()),
-        (None, Some(back)) => (back.width(), back.height()),
+        (Some(main), _) => {
+            let r = main.region(0);
+            (r.width(), r.height())
+        }
+        (None, Some(back)) => {
+            let r = back.region(0);
+            (r.width(), r.height())
+        }
         _ => (tw + left + right, th + top + bottom),
     };
     let (sw, sh) = (sys.gfx.width, sys.gfx.height);
@@ -985,8 +991,26 @@ pub(crate) fn draw_backing(
     attr: WindowAttr,
     alpha: u8,
 ) {
-    let rect = rect.intersect(&frame.rect());
-    if rect.is_empty() || alpha == 0 {
+    draw_backing_region(
+        frame,
+        rect,
+        mask.map(|surface| (surface, surface.rect())),
+        attr,
+        alpha,
+    );
+}
+
+/// Draws the translucent backing masked by a specific region of a mask surface
+/// (required for multi-region `.g00` backings such as `#SELBTN.*.BACK`).
+pub(crate) fn draw_backing_region(
+    frame: &mut Surface,
+    rect: Rect,
+    mask: Option<(&Surface, Rect)>,
+    attr: WindowAttr,
+    alpha: u8,
+) {
+    let clipped = rect.intersect(&frame.rect());
+    if clipped.is_empty() || alpha == 0 {
         return;
     }
     let colour = [attr.r, attr.g, attr.b].map(|c| c.clamp(0, 255) as u32);
@@ -995,17 +1019,17 @@ pub(crate) fn draw_backing(
         return;
     }
     let frame_stride = (frame.width as usize) * 4;
-    let x0 = (rect.x as usize) * 4;
+    let x0 = (clipped.x as usize) * 4;
     match mask {
         None => {
-            let row_bytes = (rect.w as usize) * 4;
+            let row_bytes = (clipped.w as usize) * 4;
             if attr.filter == 0 {
                 let add = [
                     div255_trunc(colour[0] * strength),
                     div255_trunc(colour[1] * strength),
                     div255_trunc(colour[2] * strength),
                 ];
-                for y in rect.y..rect.bottom() {
+                for y in clipped.y..clipped.bottom() {
                     let start = (y as usize) * frame_stride + x0;
                     for px in frame.rgba[start..start + row_bytes].chunks_exact_mut(4) {
                         px[0] = (u32::from(px[0]).saturating_sub(strength) + add[0]).min(255) as u8;
@@ -1018,7 +1042,7 @@ pub(crate) fn draw_backing(
                 let cr = colour[0] * strength;
                 let cg = colour[1] * strength;
                 let cb = colour[2] * strength;
-                for y in rect.y..rect.bottom() {
+                for y in clipped.y..clipped.bottom() {
                     let start = (y as usize) * frame_stride + x0;
                     for px in frame.rgba[start..start + row_bytes].chunks_exact_mut(4) {
                         px[0] = div255_trunc(u32::from(px[0]) * inv + cr) as u8;
@@ -1028,17 +1052,28 @@ pub(crate) fn draw_backing(
                 }
             }
         }
-        Some(mask) => {
-            let w = rect.w.min(mask.width);
-            let h = rect.h.min(mask.height);
-            if w <= 0 || h <= 0 {
+        Some((mask, mask_rect)) => {
+            let clip_dx = clipped.x - rect.x;
+            let clip_dy = clipped.y - rect.y;
+            let mask_src = Rect::new(
+                mask_rect.x + clip_dx,
+                mask_rect.y + clip_dy,
+                clipped.w.min(mask_rect.w - clip_dx),
+                clipped.h.min(mask_rect.h - clip_dy),
+            )
+            .intersect(&mask.rect());
+            if mask_src.is_empty() {
                 return;
             }
-            let row_bytes = (w as usize) * 4;
+            let dst_x = clipped.x + (mask_src.x - (mask_rect.x + clip_dx));
+            let dst_y = clipped.y + (mask_src.y - (mask_rect.y + clip_dy));
+            let row_bytes = (mask_src.w as usize) * 4;
             let mask_stride = (mask.width as usize) * 4;
-            for row in 0..h as usize {
-                let d_start = ((rect.y as usize) + row) * frame_stride + x0;
-                let m_start = row * mask_stride;
+            let mask_x0 = (mask_src.x as usize) * 4;
+            let dst_x0 = (dst_x as usize) * 4;
+            for row in 0..mask_src.h as usize {
+                let d_start = ((dst_y as usize) + row) * frame_stride + dst_x0;
+                let m_start = ((mask_src.y as usize) + row) * mask_stride + mask_x0;
                 let dst_row = &mut frame.rgba[d_start..d_start + row_bytes];
                 let mask_row = &mask.rgba[m_start..m_start + row_bytes];
                 if attr.filter == 0 {
@@ -1368,13 +1403,17 @@ fn draw_window(
         }
     } else {
         match &frame_images.back {
-            Some(back) => draw_backing(
-                frame,
-                Rect::new(window.x, window.y, back.width(), back.height()),
-                Some(&back.surface),
-                attr,
-                alpha,
-            ),
+            Some(back) => {
+                let r = back.region(0);
+                let mask_rect = Rect::from_corners(r.x1, r.y1, r.x2, r.y2);
+                draw_backing_region(
+                    frame,
+                    Rect::new(window.x, window.y, mask_rect.w, mask_rect.h),
+                    Some((&back.surface, mask_rect)),
+                    attr,
+                    alpha,
+                );
+            }
             None if frame_images.main.is_none() => draw_backing(frame, window, None, attr, alpha),
             None => {}
         }
@@ -1483,8 +1522,14 @@ fn draw_name_box(
     let inner = text_width.max(min_width);
     let box_images = waku(sys, config, true);
     let (bw, bh) = match (&box_images.main, &box_images.back) {
-        (Some(main), _) => (main.width(), main.height()),
-        (None, Some(back)) => (back.width(), back.height()),
+        (Some(main), _) => {
+            let r = main.region(0);
+            (r.width(), r.height())
+        }
+        (None, Some(back)) => {
+            let r = back.region(0);
+            (r.width(), r.height())
+        }
         _ => (inner + pad_x * 2, size + pad_y * 2),
     };
     let x = if config.name_waku_dir != 0 {
@@ -1495,13 +1540,17 @@ fn draw_name_box(
     let y = window.y + config.name_pos.1 - bh;
     let attr = config.effective_attr(sys.settings.window_attr);
     match &box_images.back {
-        Some(back) => draw_backing(
-            frame,
-            Rect::new(x, y, bw, bh),
-            Some(&back.surface),
-            attr,
-            alpha,
-        ),
+        Some(back) => {
+            let r = back.region(0);
+            let mask_rect = Rect::from_corners(r.x1, r.y1, r.x2, r.y2);
+            draw_backing_region(
+                frame,
+                Rect::new(x, y, bw, bh),
+                Some((&back.surface, mask_rect)),
+                attr,
+                alpha,
+            );
+        }
         None if box_images.main.is_none() => {
             draw_backing(frame, Rect::new(x, y, bw, bh), None, attr, alpha)
         }

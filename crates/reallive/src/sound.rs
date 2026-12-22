@@ -554,6 +554,9 @@ struct MovieStreamState {
     rate: u32,
     volume: f64,
     paused: bool,
+    /// Waits for initial movie prebuffer so sample 0 starts in lockstep with
+    /// video frame 0 instead of draining immediately into silence.
+    primed: bool,
     stopped: bool,
     frames: VecDeque<[f32; 2]>,
 }
@@ -563,14 +566,22 @@ impl MovieStreamState {
     /// Bound queued movie PCM (~6 seconds at 48 kHz) so memory stays flat.
     const MAX_FRAMES: usize = 48_000 * 6;
 
-    fn new(rate: u32, volume: f64, paused: bool) -> Self {
+    fn new(rate: u32, volume: f64, paused: bool, primed: bool) -> Self {
         Self {
             rate,
             volume,
             paused,
+            primed,
             stopped: false,
-            frames: VecDeque::with_capacity(16_384),
+            frames: VecDeque::with_capacity(48_000),
         }
+    }
+
+    fn buffered_ms(&self) -> u64 {
+        if self.rate == 0 {
+            return 0;
+        }
+        (self.frames.len() as u64 * 1000) / u64::from(self.rate)
     }
 
     fn push_interleaved(&mut self, channels: u16, samples: &[f32]) {
@@ -644,7 +655,7 @@ impl KiraSound for MovieStreamSound {
             self.stopped = true;
             return Frame::ZERO;
         }
-        if state.paused {
+        if state.paused || !state.primed {
             return Frame::ZERO;
         }
         if !self.has_samples {
@@ -1395,6 +1406,7 @@ impl Sound {
         rate: u32,
         channels: u16,
         samples: &[f32],
+        primed: bool,
     ) {
         if rate == 0 || channels == 0 || samples.is_empty() {
             return;
@@ -1416,6 +1428,7 @@ impl Sound {
                     rate,
                     volume,
                     self.host_paused,
+                    primed,
                 )));
                 let data = MovieStreamData {
                     state: state.clone(),
@@ -1431,9 +1444,36 @@ impl Sound {
             {
                 state.volume = volume;
                 state.paused = self.host_paused;
+                if primed {
+                    state.primed = true;
+                }
                 state.push_interleaved(channels, samples);
             }
         }
+    }
+
+    /// Marks the active stepped movie audio stream as ready to drain once
+    /// video frame 0 starts (or EOF is reached).
+    #[allow(unused_variables)]
+    pub fn movie_stream_set_primed(&mut self, primed: bool) {
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(stream) = &self.movie_stream
+            && let Ok(mut state) = stream.lock()
+        {
+            state.primed = primed;
+        }
+    }
+
+    /// Milliseconds of PCM currently queued in the active stepped movie stream.
+    pub fn movie_stream_buffered_ms(&self) -> u64 {
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(stream) = &self.movie_stream
+            && let Ok(state) = stream.lock()
+            && !state.stopped
+        {
+            return state.buffered_ms();
+        }
+        0
     }
 
     pub fn movie_stop(&mut self) {
@@ -1685,5 +1725,18 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert!((frames[0].left - 0.5).abs() < 1e-6);
         assert!((frames[0].right + 0.5).abs() < 1e-6);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn movie_stream_state_tracks_buffered_ms_and_waits_until_primed() {
+        let mut state = MovieStreamState::new(48_000, 1.0, false, false);
+        // Push 24,000 stereo frames = 500 ms at 48 kHz.
+        let samples = vec![0.25f32; 24_000 * 2];
+        state.push_interleaved(2, &samples);
+        assert_eq!(state.buffered_ms(), 500);
+        assert!(!state.primed);
+        state.primed = true;
+        assert!(state.primed);
     }
 }

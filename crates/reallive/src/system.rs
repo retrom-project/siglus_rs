@@ -361,12 +361,14 @@ impl System {
     /// Advances the movie; its sound starts with the picture.
     pub fn update_movie(&mut self) {
         let now = self.now();
+        let audio_buffered_ms = self.sound.movie_stream_buffered_ms();
         let Some(movie) = self.movie.as_mut() else {
             return;
         };
         let was_started = movie.started();
-        let running = movie.update(now);
-        if !was_started && movie.started() {
+        let running = movie.update_with_audio_buffer(now, audio_buffered_ms);
+        let started = movie.started();
+        if !was_started && started {
             if let Some(pcm) = movie.audio_ready.take() {
                 self.sound.movie_play(&self.settings, now, &pcm);
             }
@@ -379,7 +381,11 @@ impl System {
                 chunk.rate,
                 chunk.channels,
                 &chunk.samples,
+                started,
             );
+        }
+        if started {
+            self.sound.movie_stream_set_primed(true);
         }
         if !running {
             let movie = self.movie.take().expect("present");

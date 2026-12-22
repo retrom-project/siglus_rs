@@ -22,10 +22,21 @@ use crate::surface::{Rect, Surface};
 const CHUNK: usize = 256 * 1024;
 /// Stepped-mode input read size per demux feed (matches `game_fs` Range buffer).
 const STEPPED_CHUNK: usize = 64 * 1024;
-/// Maximum input bytes scanned per tick while waiting for a stepped video frame.
-const STEPPED_MAX_BYTES_PER_TICK: usize = 256 * 1024;
-/// Maximum video frames decoded in a single tick in stepped mode.
+/// Maximum input bytes scanned per tick while decoding a stepped video frame.
+const STEPPED_MAX_BYTES_PER_TICK: usize = 512 * 1024;
+/// Maximum video frames decoded in a single tick in stepped mode (only the
+/// final due frame is YUV→RGBA converted, preventing catch-up CPU spikes).
 const STEPPED_MAX_FRAMES_PER_TICK: usize = 2;
+/// Target decoded audio cushion queued ahead of WebAudio playback (ms).
+const STEPPED_AUDIO_TARGET_MS: u64 = 500;
+/// Initial audio prebuffer before starting video frame 0 (ms).
+const STEPPED_AUDIO_PREBUFFER_MS: u64 = 250;
+/// Longest wait for initial stepped prebuffer before starting anyway (video-only streams).
+const STEPPED_PREBUFFER_TIMEOUT_MS: u64 = 300;
+/// Bounded read-ahead bytes per tick solely to keep the movie audio ring full.
+const STEPPED_AUDIO_PUMP_MAX_BYTES: usize = 256 * 1024;
+/// Safety cap on queued compressed video PES packet bytes while audio reads ahead.
+const STEPPED_MAX_QUEUED_PACKET_BYTES: usize = 4 * 1024 * 1024;
 /// Longest wait for the audio track on threaded native playback before starting without it.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const AUDIO_WAIT_MS: u64 = 3000;
@@ -38,11 +49,47 @@ pub struct MovieAudioChunk {
     pub samples: Vec<f32>,
 }
 
+impl MovieAudioChunk {
+    fn duration_ms(&self) -> u64 {
+        let ch = usize::from(self.channels.max(1));
+        let frames = self.samples.len() / ch;
+        if self.rate == 0 {
+            0
+        } else {
+            (frames as u64 * 1000) / u64::from(self.rate)
+        }
+    }
+}
+
 struct VideoFrame {
     pts_ms: i64,
     surface: Surface,
 }
 
+struct RawVideoFrame {
+    pts_ms: i64,
+    frame: Arc<na_mpeg2_decoder::Frame>,
+    size: Option<(i32, i32)>,
+}
+
+impl RawVideoFrame {
+    fn into_video_frame(self) -> VideoFrame {
+        let (w, h) = (self.frame.width, self.frame.height);
+        let mut surface = Surface::new(w as i32, h as i32);
+        na_mpeg2_decoder::frame_to_rgba_bt601_limited(&self.frame, &mut surface.rgba);
+        if let Some((width, height)) =
+            self.size.filter(|&(w, h)| w < surface.width || h < surface.height)
+        {
+            surface = surface.crop(Rect::new(0, 0, width, height));
+        }
+        VideoFrame {
+            pts_ms: self.pts_ms,
+            surface,
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn frame_to_video_frame(
     frame: &na_mpeg2_decoder::Frame,
     size: Option<(i32, i32)>,
@@ -71,11 +118,14 @@ struct SteppedDecoder {
     per_frame: f64,
     size: Option<(i32, i32)>,
     file: Option<Box<dyn game_fs::ReadSeek>>,
+    read_buf: Vec<u8>,
     audio_pipeline: na_mpeg2_decoder::MpegAudioPipeline,
     pending_audio: VecDeque<MovieAudioChunk>,
+    pending_audio_ms: u64,
     demux: na_mpeg2_decoder::Demuxer,
     decoder: na_mpeg2_decoder::Decoder,
     packets: VecDeque<na_mpeg2_decoder::Packet>,
+    queued_packet_bytes: usize,
     pts: Option<i64>,
     sent_end: bool,
     flushed: bool,
@@ -128,11 +178,14 @@ impl SteppedDecoder {
             per_frame,
             size,
             file,
+            read_buf: vec![0u8; STEPPED_CHUNK],
             audio_pipeline: na_mpeg2_decoder::MpegAudioPipeline::new(),
             pending_audio: VecDeque::new(),
+            pending_audio_ms: 0,
             demux: na_mpeg2_decoder::Demuxer::new_auto(),
             decoder: na_mpeg2_decoder::Decoder::new(),
             packets: VecDeque::new(),
+            queued_packet_bytes: 0,
             pts: None,
             sent_end: false,
             flushed: false,
@@ -144,18 +197,74 @@ impl SteppedDecoder {
 
     fn drain_audio(&mut self, out: &mut Vec<MovieAudioChunk>) {
         out.extend(self.pending_audio.drain(..));
+        self.pending_audio_ms = 0;
     }
 
-    /// Pulls at most one decoded video frame within a bounded per-tick I/O budget,
-    /// decoding interleaved MPEG/AC-3/LPCM audio from the same single-pass reads.
-    /// Returns `Ok(Some(frame))`, `Ok(None)` if budget was reached without a new frame
-    /// yet, or `Err(())` once the video stream has ended.
-    fn next_video_frame(&mut self) -> Result<Option<VideoFrame>, ()> {
+    /// Reads one `STEPPED_CHUNK` from `self.file`, demuxing compressed video
+    /// packets into `self.packets` and decoding interleaved audio into
+    /// `self.pending_audio`. Returns bytes read (`0` on EOF/error).
+    fn read_one_chunk(&mut self) -> usize {
+        let Some(file) = self.file.as_mut() else {
+            return 0;
+        };
+        match file.read(&mut self.read_buf) {
+            Ok(0) | Err(_) => {
+                self.file = None;
+                0
+            }
+            Ok(read) => {
+                let slice = &self.read_buf[..read];
+                for packet in self.demux.push(slice, None) {
+                    if packet.stream_type == na_mpeg2_decoder::StreamType::MpegVideo {
+                        self.queued_packet_bytes += packet.data.len();
+                        self.packets.push_back(packet);
+                    }
+                }
+                let pending_audio = &mut self.pending_audio;
+                let pending_audio_ms = &mut self.pending_audio_ms;
+                let _ = self.audio_pipeline.push_with(slice, None, |chunk| {
+                    if !chunk.samples.is_empty() && chunk.sample_rate > 0 && chunk.channels > 0 {
+                        let audio_chunk = MovieAudioChunk {
+                            rate: chunk.sample_rate,
+                            channels: chunk.channels,
+                            samples: chunk.samples,
+                        };
+                        *pending_audio_ms = pending_audio_ms.saturating_add(audio_chunk.duration_ms());
+                        pending_audio.push_back(audio_chunk);
+                    }
+                });
+                read
+            }
+        }
+    }
+
+    /// Demuxes ahead (without decoding video frames) so the audio ring stays
+    /// filled to `target_ms`, absorbing I-frame decode spikes and Range fetch
+    /// latency without audio stutter.
+    fn pump_audio(&mut self, already_buffered_ms: u64, target_ms: u64, max_bytes: usize) {
+        let mut bytes_read = 0usize;
+        while already_buffered_ms.saturating_add(self.pending_audio_ms) < target_ms
+            && bytes_read < max_bytes
+            && self.file.is_some()
+            && self.queued_packet_bytes < STEPPED_MAX_QUEUED_PACKET_BYTES
+        {
+            let read = self.read_one_chunk();
+            if read == 0 {
+                break;
+            }
+            bytes_read += read;
+        }
+    }
+
+    /// Pulls at most one decoded raw MPEG video frame within a bounded per-tick
+    /// I/O budget, decoding interleaved MPEG/AC-3/LPCM audio from the same
+    /// single-pass reads. Returns `Ok(Some(frame))`, `Ok(None)` if budget was
+    /// reached without a new frame yet, or `Err(())` once the video stream ends.
+    fn next_raw_video_frame(&mut self) -> Result<Option<RawVideoFrame>, ()> {
         if self.video_done {
             return Err(());
         }
         let mut bytes_read = 0usize;
-        let mut buffer = vec![0u8; STEPPED_CHUNK];
         loop {
             let frame = if let Some(frame) = self.tail.pop_front() {
                 Some(frame)
@@ -170,11 +279,20 @@ impl SteppedDecoder {
                 }
             };
             if let Some(frame) = frame {
-                let out = frame_to_video_frame(&frame, self.size, self.per_frame, self.frame_index);
+                let pts_ms = frame
+                    .pts_90k
+                    .map_or((self.frame_index as f64 * self.per_frame) as i64, |pts| {
+                        pts / 90
+                    });
                 self.frame_index += 1;
-                return Ok(Some(out));
+                return Ok(Some(RawVideoFrame {
+                    pts_ms,
+                    frame,
+                    size: self.size,
+                }));
             }
             if let Some(packet) = self.packets.pop_front() {
+                self.queued_packet_bytes = self.queued_packet_bytes.saturating_sub(packet.data.len());
                 if packet.stream_type == na_mpeg2_decoder::StreamType::MpegVideo {
                     self.pts = packet.pts_90k;
                     if self
@@ -189,30 +307,14 @@ impl SteppedDecoder {
                 }
                 continue;
             }
-            if let Some(file) = self.file.as_mut() {
+            if self.file.is_some() {
                 if bytes_read >= STEPPED_MAX_BYTES_PER_TICK {
                     return Ok(None);
                 }
-                match file.read(&mut buffer) {
-                    Ok(0) | Err(_) => {
-                        self.file = None;
-                    }
-                    Ok(read) => {
-                        bytes_read += read;
-                        let slice = &buffer[..read];
-                        self.packets.extend(self.demux.push(slice, None));
-                        let pending_audio = &mut self.pending_audio;
-                        let _ = self.audio_pipeline.push_with(slice, None, |chunk| {
-                            if !chunk.samples.is_empty() && chunk.sample_rate > 0 && chunk.channels > 0 {
-                                pending_audio.push_back(MovieAudioChunk {
-                                    rate: chunk.sample_rate,
-                                    channels: chunk.channels,
-                                    samples: chunk.samples,
-                                });
-                            }
-                        });
-                        continue;
-                    }
+                let read = self.read_one_chunk();
+                if read > 0 {
+                    bytes_read += read;
+                    continue;
                 }
             }
             if !self.sent_end {
@@ -238,8 +340,10 @@ impl SteppedDecoder {
         self.file = None;
         self.video_done = true;
         self.packets.clear();
+        self.queued_packet_bytes = 0;
         self.tail.clear();
         self.pending_audio.clear();
+        self.pending_audio_ms = 0;
     }
 }
 
@@ -253,6 +357,30 @@ enum Backend {
     Stepped(Box<SteppedDecoder>),
 }
 
+enum PendingFrame {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Converted(VideoFrame),
+    Raw(RawVideoFrame),
+}
+
+impl PendingFrame {
+    fn pts_ms(&self) -> i64 {
+        match self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Self::Converted(frame) => frame.pts_ms,
+            Self::Raw(frame) => frame.pts_ms,
+        }
+    }
+
+    fn into_surface(self) -> Surface {
+        match self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Self::Converted(frame) => frame.surface,
+            Self::Raw(frame) => frame.into_video_frame().surface,
+        }
+    }
+}
+
 pub struct Movie {
     pub path: PathBuf,
     /// Where the picture goes (the whole screen when empty).
@@ -261,7 +389,7 @@ pub struct Movie {
     backend: Backend,
     created: u64,
     started: Option<u64>,
-    pending: Option<VideoFrame>,
+    pending: Option<PendingFrame>,
     first_pts: Option<i64>,
     pub current: Option<Rc<Surface>>,
     video_done: bool,
@@ -434,6 +562,12 @@ impl Movie {
 
     /// Advances to `now`; false once the movie has ended.
     pub fn update(&mut self, now: u64) -> bool {
+        self.update_with_audio_buffer(now, 0)
+    }
+
+    /// Advances to `now`, keeping stepped movie audio prebuffered to absorb
+    /// video decode spikes and async Range-read jitter without stuttering.
+    pub fn update_with_audio_buffer(&mut self, now: u64, audio_buffered_ms: u64) -> bool {
         if self.started.is_none() {
             match &mut self.backend {
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -451,21 +585,44 @@ impl Movie {
                         self.started = Some(now);
                     }
                 },
-                Backend::Stepped(_) => {
-                    // Single-pass streaming starts immediately without waiting
-                    // to download the entire movie audio track up front.
+                Backend::Stepped(stepped) => {
+                    // Decode the first video frame and prebuffer ~250 ms of
+                    // audio before starting the playback clock so audio sample 0
+                    // and video frame 0 begin together without an initial underrun.
+                    if self.pending.is_none() && !self.video_done {
+                        match stepped.next_raw_video_frame() {
+                            Ok(Some(frame)) => self.pending = Some(PendingFrame::Raw(frame)),
+                            Ok(None) => {}
+                            Err(()) => self.video_done = true,
+                        }
+                    }
+                    stepped.pump_audio(
+                        audio_buffered_ms,
+                        STEPPED_AUDIO_PREBUFFER_MS,
+                        STEPPED_MAX_BYTES_PER_TICK,
+                    );
+                    let total_audio = audio_buffered_ms.saturating_add(stepped.pending_audio_ms);
+                    let ready = self.video_done
+                        || (self.pending.is_some()
+                            && (total_audio >= STEPPED_AUDIO_PREBUFFER_MS
+                                || stepped.file.is_none()
+                                || now >= self.created + STEPPED_PREBUFFER_TIMEOUT_MS));
+                    if !ready {
+                        return true;
+                    }
                     self.started = Some(now);
                 }
             }
         }
         let elapsed = now.saturating_sub(self.started.expect("started")) as i64;
         let mut stepped_decoded = 0usize;
+        let mut latest_due: Option<PendingFrame> = None;
         loop {
             if self.pending.is_none() {
                 match &mut self.backend {
                     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     Backend::Threaded { video, .. } => match video.try_recv() {
-                        Ok(frame) => self.pending = Some(frame),
+                        Ok(frame) => self.pending = Some(PendingFrame::Converted(frame)),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
                             self.video_done = true;
@@ -476,10 +633,10 @@ impl Movie {
                         if stepped_decoded >= STEPPED_MAX_FRAMES_PER_TICK {
                             break;
                         }
-                        match stepped.next_video_frame() {
+                        match stepped.next_raw_video_frame() {
                             Ok(Some(frame)) => {
                                 stepped_decoded += 1;
-                                self.pending = Some(frame);
+                                self.pending = Some(PendingFrame::Raw(frame));
                             }
                             Ok(None) => break,
                             Err(()) => {
@@ -491,12 +648,26 @@ impl Movie {
                 }
             }
             let Some(frame) = &self.pending else { break };
-            let first = *self.first_pts.get_or_insert(frame.pts_ms);
-            if frame.pts_ms - first > elapsed {
+            let pts_ms = frame.pts_ms();
+            let first = *self.first_pts.get_or_insert(pts_ms);
+            if pts_ms - first > elapsed {
                 break;
             }
-            let frame = self.pending.take().expect("pending");
-            self.current = Some(Rc::new(frame.surface));
+            latest_due = self.pending.take();
+        }
+        if let Some(due) = latest_due {
+            self.current = Some(Rc::new(due.into_surface()));
+        }
+        match &mut self.backend {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Backend::Threaded { .. } => {}
+            Backend::Stepped(stepped) => {
+                stepped.pump_audio(
+                    audio_buffered_ms,
+                    STEPPED_AUDIO_TARGET_MS,
+                    STEPPED_AUDIO_PUMP_MAX_BYTES,
+                );
+            }
         }
         !(self.video_done && self.pending.is_none())
     }
@@ -575,5 +746,89 @@ mod tests {
         assert!(movie.started());
         assert!(movie.current.is_none());
         let _ = game_fs::remove_file(&path);
+    }
+
+    #[test]
+    fn movie_audio_chunk_computes_duration_ms() {
+        let chunk = MovieAudioChunk {
+            rate: 48_000,
+            channels: 2,
+            samples: vec![0.0; 48_000 * 2 / 4], // 250 ms stereo
+        };
+        assert_eq!(chunk.duration_ms(), 250);
+    }
+
+    #[test]
+    #[ignore = "set REALLIVE_TEST_MPG=/path/to/movie.mpg to profile stepped A/V buffering"]
+    fn stepped_decoder_maintains_audio_cushion_without_underrun() {
+        let path = PathBuf::from(
+            std::env::var("REALLIVE_TEST_MPG").expect("set REALLIVE_TEST_MPG"),
+        );
+        let mut movie = Movie::with_backend(
+            path.clone(),
+            None,
+            false,
+            0,
+            Backend::Stepped(Box::new(SteppedDecoder::open(&path))),
+        );
+        let mut now = 0u64;
+        let mut buffered_frames: f64 = 0.0;
+        let mut rate = 48_000u32;
+        let mut min_ms = u64::MAX;
+        let mut max_ms = 0u64;
+        let mut underruns = 0u32;
+        let mut frames_shown = 0u32;
+        let mut max_tick_ms = 0.0f64;
+        let mut started_at_tick = None;
+        let mut last_ptr = None;
+
+        for tick in 0..600u32 {
+            // Simulate a 120 ms main-thread / network stall mid-playback.
+            let dt = if tick == 200 || tick == 400 { 120 } else { 16 };
+            now += dt;
+            if movie.started() {
+                let consumed = (dt as f64 / 1000.0) * f64::from(rate);
+                if buffered_frames < consumed {
+                    underruns += 1;
+                    buffered_frames = 0.0;
+                } else {
+                    buffered_frames -= consumed;
+                }
+            }
+            let cur_ms = (buffered_frames * 1000.0 / f64::from(rate)) as u64;
+            let t0 = std::time::Instant::now();
+            let running = movie.update_with_audio_buffer(now, cur_ms);
+            let tick_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            max_tick_ms = max_tick_ms.max(tick_ms);
+            for chunk in movie.drain_audio_chunks() {
+                rate = chunk.rate;
+                buffered_frames += (chunk.samples.len() / usize::from(chunk.channels.max(1))) as f64;
+            }
+            if movie.started() {
+                if started_at_tick.is_none() {
+                    started_at_tick = Some((tick, (buffered_frames * 1000.0 / f64::from(rate)) as u64));
+                }
+                let post_ms = (buffered_frames * 1000.0 / f64::from(rate)) as u64;
+                min_ms = min_ms.min(post_ms);
+                max_ms = max_ms.max(post_ms);
+            }
+            if let Some(cur) = &movie.current {
+                let ptr = Rc::as_ptr(cur);
+                if last_ptr != Some(ptr) {
+                    last_ptr = Some(ptr);
+                    frames_shown += 1;
+                }
+            }
+            if !running {
+                break;
+            }
+        }
+        eprintln!(
+            "stepped profile: started={started_at_tick:?}, frames_shown={frames_shown}, \
+             audio_ms=[{min_ms}..{max_ms}], underruns={underruns}, max_tick_ms={max_tick_ms:.2}"
+        );
+        assert!(started_at_tick.is_some());
+        assert_eq!(underruns, 0, "stepped movie audio underran during playback");
+        assert!(min_ms >= 200, "audio cushion dipped too low: {min_ms} ms");
     }
 }
