@@ -507,16 +507,21 @@ impl Graphics {
             .ok()
             .filter(|&i| i < OBJECT_COUNT)
             .ok_or_else(|| anyhow!("reallive: invalid object {}", r.buf))?;
+        let child = match r.child {
+            None => None,
+            Some(c) => Some(
+                usize::try_from(c)
+                    .ok()
+                    .filter(|&i| i < OBJECT_COUNT)
+                    .ok_or_else(|| anyhow!("reallive: invalid child object {c}"))?,
+            ),
+        };
         self.dirty = true;
         let slot = &mut self.layer_mut(r.bg)[index];
         let parent = slot.get_or_insert_with(Object::empty);
-        let Some(child) = r.child else {
+        let Some(child) = child else {
             return Ok(parent);
         };
-        let child = usize::try_from(child)
-            .ok()
-            .filter(|&i| i < OBJECT_COUNT)
-            .ok_or_else(|| anyhow!("reallive: invalid child object {child}"))?;
         if !matches!(parent.data, Some(ObjectData::Parent(_))) {
             parent.data = Some(ObjectData::Parent(vec![None; OBJECT_COUNT]));
         }
@@ -811,6 +816,16 @@ impl Graphics {
         self.layer_shake = None;
         self.transition_frame = None;
         self.interface_hidden = false;
+        self.ccom_hidden_objects.clear();
+        self.ccom_hide_buttons = false;
+        self.paused_animations.clear();
+        self.queued_animations.clear();
+        self.object_tones.clear();
+        self.all_objects_tone = None;
+        self.background_tone = None;
+        self.foreground_tone = None;
+        self.face_tone = None;
+        self.screen_zoom = None;
         self.hik = None;
         self.snm = Default::default();
         self.haikei_image = None;
@@ -1041,9 +1056,41 @@ mod tests {
         let mut gfx = Graphics::new(&Gameexe::default(), FontSet::empty());
         gfx.draw_mode = DrawMode::Manual;
         gfx.refresh_requested = false;
+        gfx.ccom_hidden_objects.insert(5);
+        gfx.ccom_hide_buttons = true;
+        gfx.paused_animations.insert(2, 100);
+        gfx.object_tones.insert(1, 0);
+        gfx.all_objects_tone = Some(0);
+        gfx.background_tone = Some(1);
+        gfx.foreground_tone = Some(2);
+        gfx.face_tone = Some(3);
+        gfx.screen_zoom = Some((150, 400, 300));
         gfx.reset();
         assert_eq!(gfx.draw_mode, DrawMode::Auto);
         assert!(gfx.refresh_requested);
+        assert!(gfx.ccom_hidden_objects.is_empty());
+        assert!(!gfx.ccom_hide_buttons);
+        assert!(gfx.paused_animations.is_empty());
+        assert!(gfx.object_tones.is_empty());
+        assert!(gfx.all_objects_tone.is_none());
+        assert!(gfx.background_tone.is_none());
+        assert!(gfx.foreground_tone.is_none());
+        assert!(gfx.face_tone.is_none());
+        assert!(gfx.screen_zoom.is_none());
+    }
+
+    #[test]
+    fn invalid_child_object_does_not_poison_parent_or_dirty_flag() {
+        let mut gfx = Graphics::new(&Gameexe::default(), FontSet::empty());
+        gfx.dirty = false;
+        let err = gfx.object_mut(ObjectRef {
+            bg: false,
+            buf: 3,
+            child: Some(-1),
+        });
+        assert!(err.is_err());
+        assert!(gfx.fg[3].is_none(), "parent slot must not be allocated on invalid child");
+        assert!(!gfx.dirty, "dirty flag must remain false on rejected mutation");
     }
 
     #[test]

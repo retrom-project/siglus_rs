@@ -274,7 +274,11 @@ impl System {
     pub fn reset_presentation(&mut self) {
         self.in_menu = false;
         self.saved_menu_ui.clear();
+        self.selection = None;
         self.polled_buttons = None;
+        self.area_map = None;
+        self.area_map_enabled = true;
+        self.stop_movie();
         self.ui.overlay = None;
         self.ui.requests.clear();
         self.text.reset();
@@ -380,7 +384,10 @@ impl System {
         if !running {
             let movie = self.movie.take().expect("present");
             self.sound.movie_stop();
-            if movie.looped {
+            // Do not re-open a looped movie that terminated without decoding
+            // any frame (e.g. missing, empty, or unsupported container), which
+            // would otherwise spin every frame re-reading the file.
+            if movie.looped && movie.current.is_some() {
                 self.movie = Some(crate::movie::Movie::open(
                     movie.path.clone(),
                     movie.dest,
@@ -454,5 +461,50 @@ mod tests {
 
         sys.settings.skip_unread = true;
         assert!(sys.should_fast_forward());
+    }
+
+    #[test]
+    fn reset_presentation_clears_area_map_and_movie() {
+        let mut sys = System::default();
+        let mut ard = vec![0u8; 0x120 + 4];
+        ard[0..4].copy_from_slice(b"AREA");
+        ard[8..12].copy_from_slice(&2u32.to_le_bytes());
+        ard[12..16].copy_from_slice(&2u32.to_le_bytes());
+        ard[0x120..].copy_from_slice(&[1, 2, 3, 4]);
+        sys.area_map = Some(crate::ard::AreaMap::parse(&ard).unwrap());
+        sys.area_map_enabled = false;
+        sys.movie = Some(crate::movie::Movie::open(
+            PathBuf::from("/nonexistent/loop.mpg"),
+            None,
+            true,
+            0,
+        ));
+
+        sys.reset_presentation();
+        assert!(sys.area_map.is_none());
+        assert!(sys.area_map_enabled);
+        assert!(sys.movie.is_none());
+    }
+
+    #[test]
+    fn update_movie_does_not_reopen_looped_movie_that_never_started() {
+        let mut sys = System::default();
+        sys.movie = Some(crate::movie::Movie::open(
+            PathBuf::from("/nonexistent/missing.mpg"),
+            None,
+            true,
+            0,
+        ));
+        for _ in 0..50 {
+            sys.update_movie();
+            if sys.movie.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            sys.movie.is_none(),
+            "missing/unplayable looped movie must terminate instead of reopening every frame"
+        );
     }
 }

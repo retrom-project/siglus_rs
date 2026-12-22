@@ -71,16 +71,18 @@ impl FramebufferGame for Avg32Game {
         for warning in self.engine.take_warnings() {
             log::warn!("avg32: {warning}");
         }
+        let mut quit = false;
         for request in self.engine.take_requests() {
             if request == HostRequest::Quit {
-                self.ended = true;
+                quit = true;
             }
         }
-        if !self.engine.running() {
-            self.ended = true;
+        if quit || !self.engine.running() {
+            self.shutdown();
+            return false;
         }
         self.engine.render_rgba_into(&mut self.frame);
-        !self.ended
+        true
     }
 
     fn frame(&self) -> &[u8] {
