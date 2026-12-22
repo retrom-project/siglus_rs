@@ -64,6 +64,7 @@ async function fixture(failure, hooks = {}) {
       }
       width() {return 2;} height() {return 2;}
       frame_ptr() {return 4;} frame_len() {return 16;}
+      frame_generation() {return hooks.frameGeneration ? hooks.frameGeneration() : undefined;}
       cursor_visible() {return true;}
       has_save_progress() {return hooks.hasProgress ? Boolean(hooks.hasProgress()) : Boolean(hooks.progress);}
       async step(dt) {calls.push("fb:step:" + (dt > 0)); return hooks.step ? await hooks.step() : false;}
@@ -264,5 +265,24 @@ test("framebuffer bridge forwards overlayRoots and registers overlayFontPath bef
     "fonts:add:12",
     "fb:create:reallive:gbk",
   ]);
+  await session.close();
+});
+
+test("framebuffer bridge skips redundant putImageData when frame_generation is unchanged", async () => {
+  let gen = 1;
+  const f = await fixture(undefined, {frameGeneration: () => gen});
+  const session = await f.create({engine: "reallive", nls: "auto", language: undefined});
+  assert.equal(f.drawn.length, 1);
+  // Step with unchanged generation: skip redundant canvas upload.
+  f.frame();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.drawn.length, 1);
+  // Step with incremented generation: upload the new frame.
+  gen = 2;
+  f.frame();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.drawn.length, 2);
   await session.close();
 });

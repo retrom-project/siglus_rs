@@ -277,6 +277,13 @@ impl RetromFramebufferGame {
         self.game.as_ref().map_or(0, |game| game.frame().len())
     }
 
+    pub fn frame_generation(&self) -> Option<u32> {
+        self.game
+            .as_ref()
+            .and_then(|game| game.frame_generation())
+            .map(|generation| generation as u32)
+    }
+
     pub fn has_save_progress(&self) -> bool {
         self.game
             .as_ref()

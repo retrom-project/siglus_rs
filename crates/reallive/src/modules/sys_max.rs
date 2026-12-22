@@ -502,10 +502,12 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
             machine.sys.remembered.insert(1602, 0);
         }
         1610 | 1620 => {
+            let mut polled_mouse = false;
             let (x, y) = if command.params.len() >= 2 {
                 if opcode == 1610 && machine.int_target_param(command, 0).is_ok() {
                     let (mx, my) = machine.sys.input.mouse;
                     write_ints(machine, command, 0, &[mx, my])?;
+                    polled_mouse = true;
                     (mx, my)
                 } else {
                     (
@@ -514,6 +516,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
                     )
                 }
             } else {
+                polled_mouse = true;
                 machine.sys.input.mouse
             };
             machine.store = if machine.sys.area_map_enabled {
@@ -527,6 +530,9 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
             } else {
                 -1
             };
+            if polled_mouse {
+                machine.note_frame_poll(i32::from(opcode));
+            }
         }
         // EDITBOX_*_GET: key events of text boxes.
         1712..=1715 => {

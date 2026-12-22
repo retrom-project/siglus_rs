@@ -160,9 +160,14 @@ fn lz_extract(src: &[u8], unpacked: usize, unit: usize, min: usize) -> Vec<u8> {
                     return out;
                 }
                 let start = out.len() - distance;
-                for i in 0..length {
-                    let byte = out[start + i];
-                    out.push(byte);
+                let copy_len = length.min(unpacked - out.len());
+                if distance >= copy_len {
+                    out.extend_from_within(start..start + copy_len);
+                } else {
+                    for i in 0..copy_len {
+                        let byte = out[start + i];
+                        out.push(byte);
+                    }
                 }
             }
         }
@@ -269,20 +274,33 @@ pub fn decode_g00(data: &[u8]) -> Result<Image> {
                     let w = i32::from(u16_at(&bytes, at + 6)?);
                     let h = i32::from(u16_at(&bytes, at + 8)?);
                     at += 0x5c;
-                    for row in 0..h {
-                        let dy = y + row;
-                        for column in 0..w {
-                            let dx = x + column;
-                            let source = at + ((row * w + column) * 4) as usize;
-                            let Some(px) = bytes.get(source..source + 4) else {
+                    let row_start = (-y).max(0);
+                    let row_end = h.min(height - y);
+                    let col_start = (-x).max(0);
+                    let col_end = w.min(width - x);
+                    if row_start < row_end && col_start < col_end {
+                        let dst_stride = (width as usize) * 4;
+                        let src_stride = (w as usize) * 4;
+                        let copy_cols = (col_end - col_start) as usize;
+                        let copy_bytes = copy_cols * 4;
+                        for row in row_start..row_end {
+                            let s_off = at
+                                + (row as usize) * src_stride
+                                + (col_start as usize) * 4;
+                            let Some(src_row) = bytes.get(s_off..s_off + copy_bytes) else {
                                 break;
                             };
-                            if dx < 0 || dy < 0 || dx >= width || dy >= height {
-                                continue;
+                            let d_off = ((y + row) as usize) * dst_stride
+                                + ((x + col_start) as usize) * 4;
+                            let dst_row = &mut image.surface.rgba[d_off..d_off + copy_bytes];
+                            for (dst_px, src_px) in
+                                dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4))
+                            {
+                                dst_px[0] = src_px[2];
+                                dst_px[1] = src_px[1];
+                                dst_px[2] = src_px[0];
+                                dst_px[3] = src_px[3];
                             }
-                            let target = ((dy * width + dx) * 4) as usize;
-                            image.surface.rgba[target..target + 4]
-                                .copy_from_slice(&[px[2], px[1], px[0], px[3]]);
                         }
                     }
                     at += (w * h * 4) as usize;

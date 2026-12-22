@@ -17,7 +17,7 @@ use crate::input::{Button, InputEvent, Key};
 use crate::machine::{LongOp, Machine};
 use crate::nls::cell_width;
 use crate::settings::WindowAttr;
-use crate::surface::{Blend, Rect, Surface};
+use crate::surface::{Blend, Rect, Surface, div255_trunc};
 use crate::system::System;
 use crate::text::{PlacedChar, Ruby, WindowConfig};
 
@@ -193,7 +193,7 @@ pub fn line_height(config: &WindowConfig) -> i32 {
     config.moji_size + config.moji_rep.1 + config.luby_size
 }
 
-pub fn geometry(sys: &mut System, index: usize) -> Geometry {
+fn geometry_with_waku(sys: &mut System, index: usize) -> (Geometry, Waku) {
     let config = sys.text.windows[index].clone();
     let (mut tw, mut th) = text_area_size(&config);
     let [top, bottom, left, right] = config.moji_pos;
@@ -235,10 +235,17 @@ pub fn geometry(sys: &mut System, index: usize) -> Geometry {
     // Keep the window on screen, as the interpreter does.
     let x = x.min(sw - size.0).max(0);
     let y = y.min(sh - size.1).max(0);
-    Geometry {
-        window: Rect::new(x, y, size.0, size.1),
-        text: Rect::new(x + left, y + top, tw, th),
-    }
+    (
+        Geometry {
+            window: Rect::new(x, y, size.0, size.1),
+            text: Rect::new(x + left, y + top, tw, th),
+        },
+        frame,
+    )
+}
+
+pub fn geometry(sys: &mut System, index: usize) -> Geometry {
+    geometry_with_waku(sys, index).0
 }
 
 pub(crate) fn colour_index(sys: &System, index: i32) -> [u8; 3] {
@@ -907,7 +914,7 @@ pub(crate) fn draw_glyph(
     shadow: Option<[u8; 3]>,
     alpha: u8,
 ) {
-    if c == ' ' || c == '\u{3000}' {
+    if c == ' ' || c == '\u{3000}' || alpha == 0 {
         return;
     }
     let bold = sys.settings.font_weight != 0;
@@ -919,23 +926,51 @@ pub(crate) fn draw_glyph(
         Some(shadow) => &[(1, shadow), (0, colour)],
         None => &[(0, colour)],
     };
+    let alpha_u32 = u32::from(alpha);
+    let frame_stride = (frame.width as usize) * 4;
+    let gw = glyph.width as i32;
+    let gh = glyph.height as i32;
     for &(offset, rgb) in passes {
-        for gy in 0..glyph.height {
-            for gx in 0..glyph.width {
-                let coverage = glyph.coverage[gy * glyph.width + gx];
+        let base_x = x + glyph.left + offset;
+        let base_y = y + ascent + glyph.top + offset;
+        let gy_start = (-base_y).max(0);
+        let gy_end = gh.min(frame.height - base_y);
+        let gx_start = (-base_x).max(0);
+        let gx_end = gw.min(frame.width - base_x);
+        if gy_start >= gy_end || gx_start >= gx_end {
+            continue;
+        }
+        let r_u32 = u32::from(rgb[0]);
+        let g_u32 = u32::from(rgb[1]);
+        let b_u32 = u32::from(rgb[2]);
+        for gy in gy_start..gy_end {
+            let cov_row = &glyph.coverage[(gy as usize) * glyph.width..];
+            let dst_row_start = ((base_y + gy) as usize) * frame_stride;
+            for gx in gx_start..gx_end {
+                let coverage = cov_row[gx as usize];
                 if coverage == 0 {
                     continue;
                 }
-                let tx = x + glyph.left + gx as i32 + offset;
-                let ty = y + ascent + glyph.top + gy as i32 + offset;
-                if tx < 0 || ty < 0 || tx >= frame.width || ty >= frame.height {
+                let a = if alpha == 255 {
+                    u32::from(coverage)
+                } else {
+                    div255_trunc(u32::from(coverage) * alpha_u32)
+                };
+                if a == 0 {
                     continue;
                 }
-                let a = u32::from(coverage) * u32::from(alpha) / 255;
-                let at = ((ty * frame.width + tx) * 4) as usize;
-                for ch in 0..3 {
-                    let d = u32::from(frame.rgba[at + ch]);
-                    frame.rgba[at + ch] = ((d * (255 - a) + u32::from(rgb[ch]) * a) / 255) as u8;
+                let at = dst_row_start + ((base_x + gx) as usize) * 4;
+                if a == 255 {
+                    frame.rgba[at] = rgb[0];
+                    frame.rgba[at + 1] = rgb[1];
+                    frame.rgba[at + 2] = rgb[2];
+                } else {
+                    let inv = 255 - a;
+                    frame.rgba[at] = div255_trunc(u32::from(frame.rgba[at]) * inv + r_u32 * a) as u8;
+                    frame.rgba[at + 1] =
+                        div255_trunc(u32::from(frame.rgba[at + 1]) * inv + g_u32 * a) as u8;
+                    frame.rgba[at + 2] =
+                        div255_trunc(u32::from(frame.rgba[at + 2]) * inv + b_u32 * a) as u8;
                 }
             }
         }
@@ -951,26 +986,94 @@ pub(crate) fn draw_backing(
     alpha: u8,
 ) {
     let rect = rect.intersect(&frame.rect());
+    if rect.is_empty() || alpha == 0 {
+        return;
+    }
     let colour = [attr.r, attr.g, attr.b].map(|c| c.clamp(0, 255) as u32);
-    let strength = attr.alpha.clamp(0, 255) as u32 * u32::from(alpha) / 255;
-    for y in rect.y..rect.bottom() {
-        for x in rect.x..rect.right() {
-            let m = match mask {
-                Some(mask) => u32::from(mask.pixel(x - rect.x, y - rect.y)[3]) * strength / 255,
-                None => strength,
-            };
-            if m == 0 {
-                continue;
+    let strength = div255_trunc(attr.alpha.clamp(0, 255) as u32 * u32::from(alpha));
+    if strength == 0 {
+        return;
+    }
+    let frame_stride = (frame.width as usize) * 4;
+    let x0 = (rect.x as usize) * 4;
+    match mask {
+        None => {
+            let row_bytes = (rect.w as usize) * 4;
+            if attr.filter == 0 {
+                let add = [
+                    div255_trunc(colour[0] * strength),
+                    div255_trunc(colour[1] * strength),
+                    div255_trunc(colour[2] * strength),
+                ];
+                for y in rect.y..rect.bottom() {
+                    let start = (y as usize) * frame_stride + x0;
+                    for px in frame.rgba[start..start + row_bytes].chunks_exact_mut(4) {
+                        px[0] = (u32::from(px[0]).saturating_sub(strength) + add[0]).min(255) as u8;
+                        px[1] = (u32::from(px[1]).saturating_sub(strength) + add[1]).min(255) as u8;
+                        px[2] = (u32::from(px[2]).saturating_sub(strength) + add[2]).min(255) as u8;
+                    }
+                }
+            } else {
+                let inv = 255 - strength;
+                let cr = colour[0] * strength;
+                let cg = colour[1] * strength;
+                let cb = colour[2] * strength;
+                for y in rect.y..rect.bottom() {
+                    let start = (y as usize) * frame_stride + x0;
+                    for px in frame.rgba[start..start + row_bytes].chunks_exact_mut(4) {
+                        px[0] = div255_trunc(u32::from(px[0]) * inv + cr) as u8;
+                        px[1] = div255_trunc(u32::from(px[1]) * inv + cg) as u8;
+                        px[2] = div255_trunc(u32::from(px[2]) * inv + cb) as u8;
+                    }
+                }
             }
-            let at = ((y * frame.width + x) * 4) as usize;
-            for c in 0..3 {
-                let d = u32::from(frame.rgba[at + c]);
-                frame.rgba[at + c] = if attr.filter == 0 {
-                    // Subtractive: darken by the mask, then add the colour.
-                    (d.saturating_sub(m) + colour[c] * m / 255).min(255) as u8
+        }
+        Some(mask) => {
+            let w = rect.w.min(mask.width);
+            let h = rect.h.min(mask.height);
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            let row_bytes = (w as usize) * 4;
+            let mask_stride = (mask.width as usize) * 4;
+            for row in 0..h as usize {
+                let d_start = ((rect.y as usize) + row) * frame_stride + x0;
+                let m_start = row * mask_stride;
+                let dst_row = &mut frame.rgba[d_start..d_start + row_bytes];
+                let mask_row = &mask.rgba[m_start..m_start + row_bytes];
+                if attr.filter == 0 {
+                    for (px, mpx) in dst_row.chunks_exact_mut(4).zip(mask_row.chunks_exact(4)) {
+                        let ma = mpx[3];
+                        if ma == 0 {
+                            continue;
+                        }
+                        let m = div255_trunc(u32::from(ma) * strength);
+                        if m == 0 {
+                            continue;
+                        }
+                        px[0] = (u32::from(px[0]).saturating_sub(m) + div255_trunc(colour[0] * m))
+                            .min(255) as u8;
+                        px[1] = (u32::from(px[1]).saturating_sub(m) + div255_trunc(colour[1] * m))
+                            .min(255) as u8;
+                        px[2] = (u32::from(px[2]).saturating_sub(m) + div255_trunc(colour[2] * m))
+                            .min(255) as u8;
+                    }
                 } else {
-                    ((d * (255 - m) + colour[c] * m) / 255) as u8
-                };
+                    for (px, mpx) in dst_row.chunks_exact_mut(4).zip(mask_row.chunks_exact(4)) {
+                        let ma = mpx[3];
+                        if ma == 0 {
+                            continue;
+                        }
+                        let m = div255_trunc(u32::from(ma) * strength);
+                        if m == 0 {
+                            continue;
+                        }
+                        let inv = 255 - m;
+                        px[0] = div255_trunc(u32::from(px[0]) * inv + colour[0] * m) as u8;
+                        px[1] = div255_trunc(u32::from(px[1]) * inv + colour[1] * m) as u8;
+                        px[2] = div255_trunc(u32::from(px[2]) * inv + colour[2] * m) as u8;
+                    }
+                }
             }
         }
     }
@@ -1183,45 +1286,70 @@ pub fn draw_windows(
         if !sys.text.states[index].visible || sys.text.display_off[index] {
             continue;
         }
-        let geometry = geometry(sys, index);
+        let (geometry, frame_images) = geometry_with_waku(sys, index);
         let Some((alpha, dx, dy, scale)) = animation_state(sys, index, &geometry) else {
             continue;
         };
         if scale < 1.0 {
-            // Expanding windows: draw into a layer and scale it.
-            let mut layer = frame.clone();
+            // Expanding/shrinking windows: crop only the window bounds into a
+            // small temporary surface instead of cloning the full framebuffer.
+            let w = geometry.window;
+            let mut layer = frame.crop(w);
+            let local_geometry = Geometry {
+                window: Rect::new(0, 0, w.w, w.h),
+                text: Rect::new(
+                    geometry.text.x - w.x,
+                    geometry.text.y - w.y,
+                    geometry.text.w,
+                    geometry.text.h,
+                ),
+            };
             draw_window(
                 sys,
                 &mut layer,
                 index,
-                &geometry,
+                &local_geometry,
+                &frame_images,
                 window_offset,
                 text_offset,
+                (w.x, w.y),
                 255,
             );
-            let w = geometry.window;
             let dest = Rect::new(
                 w.x + (f64::from(w.w) * (1.0 - scale) / 2.0) as i32,
                 w.y + (f64::from(w.h) * (1.0 - scale) / 2.0) as i32,
                 (f64::from(w.w) * scale).max(1.0) as i32,
                 (f64::from(w.h) * scale).max(1.0) as i32,
             );
-            frame.stretch_blit(&layer, w, dest, alpha, Blend::Copy);
+            frame.stretch_blit(&layer, layer.rect(), dest, alpha, Blend::Copy);
         } else {
             let shifted = (window_offset.0 + dx, window_offset.1 + dy);
             let text_shift = (text_offset.0 + dx, text_offset.1 + dy);
-            draw_window(sys, frame, index, &geometry, shifted, text_shift, alpha);
+            draw_window(
+                sys,
+                frame,
+                index,
+                &geometry,
+                &frame_images,
+                shifted,
+                text_shift,
+                (0, 0),
+                alpha,
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_window(
     sys: &mut System,
     frame: &mut Surface,
     index: usize,
     geometry: &Geometry,
+    frame_images: &Waku,
     window_offset: (i32, i32),
     text_offset: (i32, i32),
+    layer_origin: (i32, i32),
     alpha: u8,
 ) {
     let config = sys.text.windows[index].clone();
@@ -1232,7 +1360,6 @@ fn draw_window(
         geometry.window.w,
         geometry.window.h,
     );
-    let frame_images = waku(sys, &config, false);
     // Faces behind the window.
     draw_faces(sys, frame, index, geometry, true, alpha);
     if frame_images.type4 {
@@ -1289,7 +1416,7 @@ fn draw_window(
     }
     if config.name_mod == 1 {
         if let Some(name) = sys.text.states[index].namebox.clone() {
-            draw_name_box(sys, frame, &config, window, &name, alpha);
+            draw_name_box(sys, frame, &config, window, layer_origin, &name, alpha);
         }
     }
     if index == sys.text.active {
@@ -1342,6 +1469,7 @@ fn draw_name_box(
     frame: &mut Surface,
     config: &WindowConfig,
     window: Rect,
+    layer_origin: (i32, i32),
     name: &str,
     alpha: u8,
 ) {
@@ -1360,7 +1488,7 @@ fn draw_name_box(
         _ => (inner + pad_x * 2, size + pad_y * 2),
     };
     let x = if config.name_waku_dir != 0 {
-        config.name_pos.0
+        config.name_pos.0 - layer_origin.0
     } else {
         window.x + config.name_pos.0
     };

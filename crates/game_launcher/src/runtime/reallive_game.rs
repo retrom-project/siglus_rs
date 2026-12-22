@@ -9,7 +9,6 @@ use crate::nls::Nls;
 
 pub struct RealLiveGame {
     engine: Engine,
-    frame: Vec<u8>,
     size: (u32, u32),
     ended: bool,
 }
@@ -23,14 +22,14 @@ impl RealLiveGame {
         let mut options = EngineOptions::new(root);
         options.nls = nls.to_reallive();
         options.virtual_clock = virtual_clock;
-        let engine = Engine::open(options)?;
+        let mut engine = Engine::open(options)?;
+        engine.alloc_frame_buffer();
         let size = (
             engine.machine.sys.gfx.width.max(1) as u32,
             engine.machine.sys.gfx.height.max(1) as u32,
         );
         Ok(Self {
             engine,
-            frame: vec![0; (size.0 * size.1 * 4) as usize],
             size,
             ended: false,
         })
@@ -76,7 +75,7 @@ impl FramebufferGame for RealLiveGame {
             self.shutdown();
             return false;
         }
-        self.engine.render_rgba_into(&mut self.frame);
+        self.engine.render_in_place();
         self.size = (
             self.engine.machine.sys.gfx.width.max(1) as u32,
             self.engine.machine.sys.gfx.height.max(1) as u32,
@@ -85,7 +84,11 @@ impl FramebufferGame for RealLiveGame {
     }
 
     fn frame(&self) -> &[u8] {
-        &self.frame
+        self.engine.frame_rgba()
+    }
+
+    fn frame_generation(&self) -> Option<u64> {
+        Some(self.engine.frame_generation())
     }
 
     fn pointer_move(&mut self, x: i32, y: i32) {

@@ -125,8 +125,19 @@ impl std::fmt::Debug for Surface {
 }
 
 #[inline]
+pub(crate) fn div255_round(x: u32) -> u8 {
+    let t = x + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+#[inline]
+pub(crate) fn div255_trunc(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
+#[inline]
 fn lerp(dst: u8, src: u8, alpha: u32) -> u8 {
-    ((u32::from(dst) * (255 - alpha) + u32::from(src) * alpha + 127) / 255) as u8
+    div255_round(u32::from(dst) * (255 - alpha) + u32::from(src) * alpha)
 }
 
 impl Surface {
@@ -172,17 +183,31 @@ impl Surface {
 
     pub fn fill(&mut self, rect: Rect, colour: [u8; 4], opacity: u8) {
         let rect = rect.intersect(&self.rect());
+        if rect.is_empty() || opacity == 0 {
+            return;
+        }
         let alpha = u32::from(opacity);
-        for y in rect.y..rect.bottom() {
-            for x in rect.x..rect.right() {
-                let at = self.at(x, y);
-                let pixel = &mut self.rgba[at..at + 4];
-                if alpha == 255 {
+        let stride = (self.width as usize) * 4;
+        let x0 = (rect.x as usize) * 4;
+        let row_bytes = (rect.w as usize) * 4;
+        if alpha == 255 {
+            for y in rect.y..rect.bottom() {
+                let start = (y as usize) * stride + x0;
+                for pixel in self.rgba[start..start + row_bytes].chunks_exact_mut(4) {
                     pixel.copy_from_slice(&colour);
-                } else {
-                    for c in 0..3 {
-                        pixel[c] = lerp(pixel[c], colour[c], alpha);
-                    }
+                }
+            }
+        } else {
+            let inv = 255 - alpha;
+            let cr = u32::from(colour[0]) * alpha;
+            let cg = u32::from(colour[1]) * alpha;
+            let cb = u32::from(colour[2]) * alpha;
+            for y in rect.y..rect.bottom() {
+                let start = (y as usize) * stride + x0;
+                for pixel in self.rgba[start..start + row_bytes].chunks_exact_mut(4) {
+                    pixel[0] = div255_round(u32::from(pixel[0]) * inv + cr);
+                    pixel[1] = div255_round(u32::from(pixel[1]) * inv + cg);
+                    pixel[2] = div255_round(u32::from(pixel[2]) * inv + cb);
                 }
             }
         }
@@ -278,25 +303,150 @@ impl Surface {
             return;
         }
         let op = u32::from(opacity);
+        let dst_stride = (self.width as usize) * 4;
+        let src_stride = (src.width as usize) * 4;
+        let dst_x0 = (dx as usize) * 4;
+        let src_x0 = (src_rect.x as usize) * 4;
+        let row_bytes = (src_rect.w as usize) * 4;
+
+        if mask.is_none() {
+            match (blend, opacity) {
+                (Blend::Copy, 255) => {
+                    if src_rect.w == self.width
+                        && src_rect.w == src.width
+                        && dx == 0
+                        && src_rect.x == 0
+                    {
+                        let d_start = (dy as usize) * dst_stride;
+                        let s_start = (src_rect.y as usize) * src_stride;
+                        let total = (src_rect.h as usize) * row_bytes;
+                        self.rgba[d_start..d_start + total]
+                            .copy_from_slice(&src.rgba[s_start..s_start + total]);
+                    } else {
+                        for row in 0..src_rect.h as usize {
+                            let d_start = ((dy as usize) + row) * dst_stride + dst_x0;
+                            let s_start = ((src_rect.y as usize) + row) * src_stride + src_x0;
+                            self.rgba[d_start..d_start + row_bytes]
+                                .copy_from_slice(&src.rgba[s_start..s_start + row_bytes]);
+                        }
+                    }
+                    return;
+                }
+                (Blend::Copy, _) => {
+                    let inv = 255 - op;
+                    for row in 0..src_rect.h as usize {
+                        let d_start = ((dy as usize) + row) * dst_stride + dst_x0;
+                        let s_start = ((src_rect.y as usize) + row) * src_stride + src_x0;
+                        let dst_row = &mut self.rgba[d_start..d_start + row_bytes];
+                        let src_row = &src.rgba[s_start..s_start + row_bytes];
+                        for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                            d[0] = div255_round(u32::from(d[0]) * inv + u32::from(s[0]) * op);
+                            d[1] = div255_round(u32::from(d[1]) * inv + u32::from(s[1]) * op);
+                            d[2] = div255_round(u32::from(d[2]) * inv + u32::from(s[2]) * op);
+                            d[3] = div255_round(u32::from(d[3]) * inv + u32::from(s[3]) * op);
+                        }
+                    }
+                    return;
+                }
+                (Blend::Mask, 255) => {
+                    for row in 0..src_rect.h as usize {
+                        let d_start = ((dy as usize) + row) * dst_stride + dst_x0;
+                        let s_start = ((src_rect.y as usize) + row) * src_stride + src_x0;
+                        let dst_row = &mut self.rgba[d_start..d_start + row_bytes];
+                        let src_row = &src.rgba[s_start..s_start + row_bytes];
+                        for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                            let sa = s[3];
+                            if sa == 0 {
+                                continue;
+                            }
+                            if sa == 255 {
+                                d.copy_from_slice(s);
+                            } else {
+                                let a = u32::from(sa);
+                                let inv = 255 - a;
+                                d[0] = div255_round(u32::from(d[0]) * inv + u32::from(s[0]) * a);
+                                d[1] = div255_round(u32::from(d[1]) * inv + u32::from(s[1]) * a);
+                                d[2] = div255_round(u32::from(d[2]) * inv + u32::from(s[2]) * a);
+                                let da = u32::from(d[3]);
+                                d[3] = (da + div255_trunc((255 - da) * a)).min(255) as u8;
+                            }
+                        }
+                    }
+                    return;
+                }
+                (Blend::Mask, _) => {
+                    for row in 0..src_rect.h as usize {
+                        let d_start = ((dy as usize) + row) * dst_stride + dst_x0;
+                        let s_start = ((src_rect.y as usize) + row) * src_stride + src_x0;
+                        let dst_row = &mut self.rgba[d_start..d_start + row_bytes];
+                        let src_row = &src.rgba[s_start..s_start + row_bytes];
+                        for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                            let sa = s[3];
+                            if sa == 0 {
+                                continue;
+                            }
+                            let a = div255_trunc(op * u32::from(sa));
+                            if a == 0 {
+                                continue;
+                            }
+                            let inv = 255 - a;
+                            d[0] = div255_round(u32::from(d[0]) * inv + u32::from(s[0]) * a);
+                            d[1] = div255_round(u32::from(d[1]) * inv + u32::from(s[1]) * a);
+                            d[2] = div255_round(u32::from(d[2]) * inv + u32::from(s[2]) * a);
+                            let da = u32::from(d[3]);
+                            d[3] = (da + div255_trunc((255 - da) * a)).min(255) as u8;
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    let uses_mask = blend.uses_mask();
+                    for row in 0..src_rect.h as usize {
+                        let d_start = ((dy as usize) + row) * dst_stride + dst_x0;
+                        let s_start = ((src_rect.y as usize) + row) * src_stride + src_x0;
+                        let dst_row = &mut self.rgba[d_start..d_start + row_bytes];
+                        let src_row = &src.rgba[s_start..s_start + row_bytes];
+                        for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                            let s = [s[0], s[1], s[2], s[3]];
+                            let alpha = if uses_mask {
+                                div255_trunc(op * u32::from(s[3]))
+                            } else {
+                                op
+                            };
+                            if alpha == 0 {
+                                continue;
+                            }
+                            combine(d, s, alpha, blend, op);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        let mask = mask.expect("checked is_none above");
+        let uses_mask = blend.uses_mask();
         for row in 0..src_rect.h {
             let sy = src_rect.y + row;
             let ty = dy + row;
-            for column in 0..src_rect.w {
-                let sx = src_rect.x + column;
-                let tx = dx + column;
-                let s = src.pixel(sx, sy);
+            let d_start = (ty as usize) * dst_stride + dst_x0;
+            let s_start = (sy as usize) * src_stride + src_x0;
+            let dst_row = &mut self.rgba[d_start..d_start + row_bytes];
+            let src_row = &src.rgba[s_start..s_start + row_bytes];
+            for (column, (d, s)) in dst_row
+                .chunks_exact_mut(4)
+                .zip(src_row.chunks_exact(4))
+                .enumerate()
+            {
+                let s = [s[0], s[1], s[2], s[3]];
                 let mut alpha = op;
-                if blend.uses_mask() {
-                    alpha = alpha * u32::from(s[3]) / 255;
+                if uses_mask {
+                    alpha = div255_trunc(alpha * u32::from(s[3]));
                 }
-                if let Some(mask) = &mask {
-                    alpha = alpha * mask.level(tx, ty) / 255;
-                }
+                alpha = div255_trunc(alpha * mask.level(dx + column as i32, ty));
                 if alpha == 0 {
                     continue;
                 }
-                let at = self.at(tx, ty);
-                let d = &mut self.rgba[at..at + 4];
                 combine(d, s, alpha, blend, op);
             }
         }
@@ -329,29 +479,41 @@ impl Surface {
         opacity: u8,
         blend: Blend,
     ) {
-        if src_rect.is_empty() || dst_rect.is_empty() {
+        if src_rect.is_empty() || dst_rect.is_empty() || opacity == 0 {
+            return;
+        }
+        if src_rect.w == dst_rect.w && src_rect.h == dst_rect.h {
+            self.blit(src, src_rect, dst_rect.x, dst_rect.y, opacity, blend, None);
             return;
         }
         let clip = dst_rect.intersect(&self.rect());
+        if clip.is_empty() {
+            return;
+        }
         let sx_scale = f64::from(src_rect.w) / f64::from(dst_rect.w);
         let sy_scale = f64::from(src_rect.h) / f64::from(dst_rect.h);
         let op = u32::from(opacity);
+        let uses_mask = blend.uses_mask();
+        let dst_stride = (self.width as usize) * 4;
         for ty in clip.y..clip.bottom() {
-            for tx in clip.x..clip.right() {
+            let fy = f64::from(src_rect.y) + (f64::from(ty - dst_rect.y) + 0.5) * sy_scale - 0.5;
+            let row_start = (ty as usize) * dst_stride + (clip.x as usize) * 4;
+            let row_bytes = (clip.w as usize) * 4;
+            let dst_row = &mut self.rgba[row_start..row_start + row_bytes];
+            for (dx, d) in dst_row.chunks_exact_mut(4).enumerate() {
+                let tx = clip.x + dx as i32;
                 let fx =
                     f64::from(src_rect.x) + (f64::from(tx - dst_rect.x) + 0.5) * sx_scale - 0.5;
-                let fy =
-                    f64::from(src_rect.y) + (f64::from(ty - dst_rect.y) + 0.5) * sy_scale - 0.5;
                 let s = sample_bilinear(src, fx, fy, src_rect);
-                let mut alpha = op;
-                if blend.uses_mask() {
-                    alpha = alpha * u32::from(s[3]) / 255;
-                }
+                let alpha = if uses_mask {
+                    div255_trunc(op * u32::from(s[3]))
+                } else {
+                    op
+                };
                 if alpha == 0 {
                     continue;
                 }
-                let at = self.at(tx, ty);
-                combine(&mut self.rgba[at..at + 4], s, alpha, blend, op);
+                combine(d, s, alpha, blend, op);
             }
         }
     }
@@ -403,40 +565,89 @@ impl Surface {
             .bounds(src_rect)
             .intersect(&clip)
             .intersect(&self.rect());
+        if bounds.is_empty() {
+            return;
+        }
         let op = u32::from(opacity);
+        let uses_mask = blend.uses_mask();
         let identity = transform.is_translation();
+        if identity {
+            let shift_x = (0.5 - transform.dest.0 + transform.origin.0).floor() as i32;
+            let shift_y = (0.5 - transform.dest.1 + transform.origin.1).floor() as i32;
+            let mapped = Rect::new(
+                src_rect.x - shift_x,
+                src_rect.y - shift_y,
+                src_rect.w,
+                src_rect.h,
+            );
+            let dst_rect = bounds.intersect(&mapped);
+            if dst_rect.is_empty() {
+                return;
+            }
+            let clipped_src = Rect::new(
+                dst_rect.x + shift_x,
+                dst_rect.y + shift_y,
+                dst_rect.w,
+                dst_rect.h,
+            );
+            let Some(tint) = tint else {
+                self.blit(src, clipped_src, dst_rect.x, dst_rect.y, opacity, blend, None);
+                return;
+            };
+            let dst_stride = (self.width as usize) * 4;
+            let src_stride = (src.width as usize) * 4;
+            let dst_x0 = (dst_rect.x as usize) * 4;
+            let src_x0 = (clipped_src.x as usize) * 4;
+            let row_bytes = (dst_rect.w as usize) * 4;
+            for row in 0..dst_rect.h as usize {
+                let d_start = ((dst_rect.y as usize) + row) * dst_stride + dst_x0;
+                let s_start = ((clipped_src.y as usize) + row) * src_stride + src_x0;
+                let dst_row = &mut self.rgba[d_start..d_start + row_bytes];
+                let src_row = &src.rgba[s_start..s_start + row_bytes];
+                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let s = tint([s[0], s[1], s[2], s[3]]);
+                    let alpha = if uses_mask {
+                        div255_trunc(op * u32::from(s[3]))
+                    } else {
+                        op
+                    };
+                    if alpha == 0 {
+                        continue;
+                    }
+                    combine(d, s, alpha, blend, op);
+                }
+            }
+            return;
+        }
+        let dst_stride = (self.width as usize) * 4;
         for ty in bounds.y..bounds.bottom() {
-            for tx in bounds.x..bounds.right() {
+            let row_start = (ty as usize) * dst_stride + (bounds.x as usize) * 4;
+            let row_bytes = (bounds.w as usize) * 4;
+            let dst_row = &mut self.rgba[row_start..row_start + row_bytes];
+            for (dx, d) in dst_row.chunks_exact_mut(4).enumerate() {
+                let tx = bounds.x + dx as i32;
                 let (fx, fy) = transform.inverse(f64::from(tx) + 0.5, f64::from(ty) + 0.5);
-                let s = if identity {
-                    let (sx, sy) = (fx.floor() as i32, fy.floor() as i32);
-                    if !src_rect.contains(sx, sy) {
-                        continue;
-                    }
-                    src.pixel(sx, sy)
-                } else {
-                    if fx < f64::from(src_rect.x) - 0.5
-                        || fy < f64::from(src_rect.y) - 0.5
-                        || fx > f64::from(src_rect.right()) + 0.5
-                        || fy > f64::from(src_rect.bottom()) + 0.5
-                    {
-                        continue;
-                    }
-                    sample_bilinear(src, fx - 0.5, fy - 0.5, src_rect)
-                };
+                if fx < f64::from(src_rect.x) - 0.5
+                    || fy < f64::from(src_rect.y) - 0.5
+                    || fx > f64::from(src_rect.right()) + 0.5
+                    || fy > f64::from(src_rect.bottom()) + 0.5
+                {
+                    continue;
+                }
+                let s = sample_bilinear(src, fx - 0.5, fy - 0.5, src_rect);
                 let s = match tint {
                     Some(f) => f(s),
                     None => s,
                 };
-                let mut alpha = op;
-                if blend.uses_mask() {
-                    alpha = alpha * u32::from(s[3]) / 255;
-                }
+                let alpha = if uses_mask {
+                    div255_trunc(op * u32::from(s[3]))
+                } else {
+                    op
+                };
                 if alpha == 0 {
                     continue;
                 }
-                let at = self.at(tx, ty);
-                combine(&mut self.rgba[at..at + 4], s, alpha, blend, op);
+                combine(d, s, alpha, blend, op);
             }
         }
     }
@@ -478,20 +689,25 @@ fn combine(d: &mut [u8], s: [u8; 4], alpha: u32, blend: Blend, opacity: u32) {
             }
         }
         Blend::Mask => {
-            for c in 0..3 {
-                d[c] = lerp(d[c], s[c], alpha);
+            if alpha == 255 {
+                d.copy_from_slice(&s);
+            } else {
+                for c in 0..3 {
+                    d[c] = lerp(d[c], s[c], alpha);
+                }
+                let da = u32::from(d[3]);
+                d[3] = (da + div255_trunc((255 - da) * alpha)).min(255) as u8;
             }
-            d[3] = (u32::from(d[3]) + (255 - u32::from(d[3])) * alpha / 255).min(255) as u8;
         }
         Blend::Add | Blend::MaskAdd => {
             for c in 0..3 {
-                d[c] = (u32::from(d[c]) + u32::from(s[c]) * alpha / 255).min(255) as u8;
+                d[c] = (u32::from(d[c]) + div255_trunc(u32::from(s[c]) * alpha)).min(255) as u8;
             }
         }
         Blend::Sub | Blend::MaskSub => {
             for c in 0..3 {
                 let inverted = 255 - u32::from(s[c]);
-                d[c] = u32::from(d[c]).saturating_sub(inverted * alpha / 255) as u8;
+                d[c] = u32::from(d[c]).saturating_sub(div255_trunc(inverted * alpha)) as u8;
             }
         }
         Blend::And => {
@@ -674,5 +890,42 @@ mod tests {
     #[test]
     fn tint_screens_and_multiplies() {
         assert_eq!(apply_tint([100, 100, 100], [255, 0, -255]), [255, 100, 0]);
+    }
+
+    #[test]
+    fn division_free_div255_matches_exact_integer_division() {
+        for x in 0..=255u32 * 255 {
+            assert_eq!(
+                div255_round(x),
+                ((x + 127) / 255) as u8,
+                "div255_round mismatch at {x}"
+            );
+            assert_eq!(
+                div255_trunc(x),
+                x / 255,
+                "div255_trunc mismatch at {x}"
+            );
+        }
+    }
+
+    #[test]
+    fn translation_draw_transformed_matches_blit_with_clip() {
+        let mut src = Surface::new(8, 8);
+        for (i, px) in src.rgba.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 180]);
+        }
+        let mut a = Surface::new(10, 10);
+        let mut b = Surface::new(10, 10);
+        a.fill(a.rect(), [20, 40, 60, 255], 255);
+        b.fill(b.rect(), [20, 40, 60, 255], 255);
+
+        let src_rect = Rect::new(1, 2, 6, 5);
+        let clip = Rect::new(2, 1, 5, 6);
+        let transform = Transform::new((1.0, 2.0), (1.0, 0.0), 0.0, (1.0, 1.0));
+        a.draw_transformed(&src, src_rect, &transform, clip, 200, Blend::Mask, None);
+
+        // Equivalent manual clip: dest_x = 1, dest_y = 0, clipped to (2, 1, 5, 6)
+        b.blit(&src, Rect::new(2, 3, 5, 4), 2, 1, 200, Blend::Mask, None);
+        assert_eq!(a.rgba, b.rgba);
     }
 }

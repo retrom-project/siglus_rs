@@ -126,11 +126,18 @@ export async function create(options) {
       game = await RetromFramebufferGame.create(engine, options.nls ?? "auto");
       refreshProgress();
       let imageData = null;
+      let lastGeneration = undefined;
       present = () => {
         const w = game.width(), h = game.height();
         if (!w || !h) return;
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w; canvas.height = h; imageData = null;
+        const resized = canvas.width !== w || canvas.height !== h;
+        if (resized) {
+          canvas.width = w; canvas.height = h; imageData = null; lastGeneration = undefined;
+        }
+        const generation = typeof game.frame_generation === "function" ? game.frame_generation() : undefined;
+        if (generation !== undefined && generation === lastGeneration && imageData) {
+          if (canvas.style) canvas.style.cursor = game.cursor_visible() ? "" : "none";
+          return;
         }
         const ptr = game.frame_ptr(), len = game.frame_len();
         const memory = wasm?.memory;
@@ -138,6 +145,7 @@ export async function create(options) {
         if (!imageData) imageData = ctx.createImageData(w, h);
         imageData.data.set(new Uint8ClampedArray(memory.buffer, ptr, len));
         ctx.putImageData(imageData, 0, 0);
+        lastGeneration = generation;
         if (canvas.style) canvas.style.cursor = game.cursor_visible() ? "" : "none";
       };
     }

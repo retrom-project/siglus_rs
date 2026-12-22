@@ -460,7 +460,6 @@ impl Graphics {
     pub fn load_image(&mut self, resources: &Resources, name: &str) -> Result<Rc<Image>> {
         let key = name.trim().to_lowercase();
         if let Some(image) = self.images.get(&key) {
-            self.loaded_images.push(name.to_owned());
             return Ok(image.clone());
         }
         let bytes = resources
@@ -476,6 +475,9 @@ impl Graphics {
             }
         }
         self.images.insert(key, image.clone());
+        if self.loaded_images.len() >= 512 {
+            self.loaded_images.clear();
+        }
         self.loaded_images.push(name.to_owned());
         Ok(image)
     }

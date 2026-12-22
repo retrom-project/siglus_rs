@@ -134,7 +134,14 @@ pub fn compose_into(sys: &mut System, frame: &mut Surface) {
     if let Some(movie) = &sys.movie {
         if let Some(picture) = &movie.current {
             let dest = movie.dest.unwrap_or(frame.rect());
-            frame.stretch_blit(picture, picture.rect(), dest, 255, Blend::Copy);
+            if dest == frame.rect()
+                && picture.width == frame.width
+                && picture.height == frame.height
+            {
+                copy_surface_into(picture, frame);
+            } else {
+                frame.stretch_blit(picture, picture.rect(), dest, 255, Blend::Copy);
+            }
         }
     }
     crate::ui_render::draw_overlay(sys, frame);
