@@ -5,7 +5,7 @@ extern crate web_sys;
 use self::js_sys::eval;
 use self::wasm_bindgen::prelude::*;
 use self::wasm_bindgen::JsCast;
-use self::web_sys::{AudioContext, AudioContextOptions};
+use self::web_sys::{AudioContext, AudioContextOptions, AudioContextState};
 use crate::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::{
     BackendSpecificError, BufferSize, BuildStreamError, Data, DefaultStreamConfigError,
@@ -45,7 +45,22 @@ const DEFAULT_SAMPLE_RATE: SampleRate = SampleRate(44_100);
 const MIN_BUFFER_SIZE: u32 = 1;
 const MAX_BUFFER_SIZE: u32 = u32::MAX;
 const DEFAULT_BUFFER_SIZE: usize = 2048;
+const NUM_BUFFERS: usize = 4;
+const MIN_LEAD_SECS: f64 = 0.005;
+const RESYNC_LEAD_SECS: f64 = 0.025;
 const SUPPORTED_SAMPLE_FORMAT: SampleFormat = SampleFormat::F32;
+
+/// Computes the next WebAudio schedule timestamp without ever scheduling in the
+/// past (which causes `AudioBufferSourceNode::start` to overlap multiple buffers
+/// simultaneously at `now`, causing clipping and crackling cascades).
+#[inline]
+fn next_buffer_start_time(cursor: f64, now: f64) -> f64 {
+    if cursor > now + MIN_LEAD_SECS {
+        cursor
+    } else {
+        now + RESYNC_LEAD_SECS
+    }
+}
 
 impl Host {
     pub fn new() -> Result<Self, crate::HostUnavailable> {
@@ -248,10 +263,10 @@ impl DeviceTrait for Device {
         // A cursor keeping track of the current time at which new frames should be scheduled.
         let time = Arc::new(RwLock::new(0f64));
 
-        // Create a set of closures / callbacks which will continuously fetch and schedule sample
-        // playback. Starting with two workers, e.g. a front and back buffer so that audio frames
-        // can be fetched in the background.
-        for _i in 0..2 {
+        // Create a pool of closures / callbacks which continuously fetch and schedule sample
+        // playback. Using 4 queued buffers (~185ms total lookahead at 44.1 kHz / 2048 frames)
+        // absorbs single-threaded Wasm frame/decode jitter without underrunning.
+        for _i in 0..NUM_BUFFERS {
             let data_callback_handle = data_callback.clone();
             let ctx_handle = ctx.clone();
             let alive_handle = alive.clone();
@@ -294,21 +309,22 @@ impl DeviceTrait for Device {
                 .unwrap()
                 .replace(Closure::wrap(Box::new(move || {
                     // A queued onended event can outlive Stream::drop.
-                    if !alive_handle.load(Ordering::Acquire) { return; }
+                    if !alive_handle.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if ctx_handle.state() == AudioContextState::Closed {
+                        return;
+                    }
                     let now = ctx_handle.current_time();
+                    // Reserve this buffer's schedule slot atomically and resync
+                    // ahead of `now` after any underrun so buffers never overlap.
                     let time_at_start_of_buffer = {
-                        let time_at_start_of_buffer = time_handle
-                            .read()
-                            .expect("Unable to get a read lock on the time cursor");
-                        // Synchronise first buffer as necessary (eg. keep the time value
-                        // referenced to the context clock).
-                        if *time_at_start_of_buffer > 0.001 {
-                            *time_at_start_of_buffer
-                        } else {
-                            // 25ms of time to fetch the first sample data, increase to avoid
-                            // initial underruns.
-                            now + 0.025
-                        }
+                        let mut cursor = time_handle
+                            .write()
+                            .expect("Unable to get a write lock on the time cursor");
+                        let start = next_buffer_start_time(*cursor, now);
+                        *cursor = start + buffer_time_step_secs;
+                        start
                     };
 
                     // Populate the sample data into an interleaved temporary buffer.
@@ -329,8 +345,12 @@ impl DeviceTrait for Device {
                     // As wasm-bindgen only gives us a copy, not a direct reference.
                     for channel in 0..n_channels {
                         for i in 0..buffer_size_frames {
-                            temporary_channel_buffer[i] =
-                                temporary_buffer[n_channels * i + channel];
+                            let sample = temporary_buffer[n_channels * i + channel];
+                            temporary_channel_buffer[i] = if sample.is_finite() {
+                                sample.clamp(-1.0, 1.0)
+                            } else {
+                                0.0
+                            };
                         }
 
                         #[cfg(not(target_feature = "atomics"))]
@@ -380,12 +400,9 @@ impl DeviceTrait for Device {
                             .unchecked_ref(),
                     ));
 
-                    source
-                        .start_with_when(time_at_start_of_buffer)
-                        .expect("Unable to start the webaudio buffer source");
-
-                    // Keep track of when the next buffer worth of samples should be played.
-                    *time_handle.write().unwrap() = time_at_start_of_buffer + buffer_time_step_secs;
+                    if source.start_with_when(time_at_start_of_buffer).is_err() {
+                        return;
+                    }
                 }) as Box<dyn FnMut()>));
 
             on_ended_closures.push(on_ended_closure);
@@ -414,12 +431,9 @@ impl StreamTrait for Stream {
         let window = web_sys::window().unwrap();
         match self.ctx.resume() {
             Ok(_) => {
-                // Begin webaudio playback, initially scheduling the closures to fire on a timeout
-                // event.
-                let mut offset_ms = 10;
-                let time_step_secs =
-                    buffer_time_step_secs(self.buffer_size_frames, self.config.sample_rate);
-                let time_step_ms = (time_step_secs * 1_000.0) as i32;
+                // Begin webaudio playback by queueing all initial buffers tightly so
+                // the full lookahead window is armed immediately without gaps.
+                let mut offset_ms = 0;
                 for on_ended_closure in self.on_ended_closures.iter() {
                     window
                         .set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -433,7 +447,7 @@ impl StreamTrait for Stream {
                             offset_ms,
                         )
                         .unwrap();
-                    offset_ms += time_step_ms;
+                    offset_ms += 5;
                 }
                 Ok(())
             }
