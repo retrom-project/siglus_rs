@@ -264,8 +264,30 @@ pub struct SlotMenu {
 }
 
 impl SlotMenu {
+    fn dialog_title(gameexe: &crate::gameexe::Gameexe, saving: bool) -> String {
+        let (dlg_key, syscom_key, fallback) = if saving {
+            ("DLGSAVEMESSAGE_TITLE_STR", "SYSCOM.000", "セーブ")
+        } else {
+            ("DLGLOADMESSAGE_TITLE_STR", "SYSCOM.001", "ロード")
+        };
+        gameexe
+            .str(dlg_key)
+            .filter(|s| !s.is_empty())
+            .or_else(|| gameexe.str(syscom_key).filter(|s| !s.is_empty()))
+            .unwrap_or(fallback)
+            .to_owned()
+    }
+
+    fn nodata_label(gameexe: &crate::gameexe::Gameexe) -> &str {
+        gameexe
+            .str("SAVE_NODATA")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("----")
+    }
+
     pub fn new(machine: &Machine, kind: SlotMenuKind) -> Self {
         let saving = matches!(kind, SlotMenuKind::Save | SlotMenuKind::ChooseSave);
+        let nodata = Self::nodata_label(&machine.gameexe);
         let rows = (0..slot_count(machine))
             .map(|slot| match crate::save::slot_header(machine, slot) {
                 Some(header) => Row {
@@ -282,7 +304,7 @@ impl SlotMenu {
                     enabled: true,
                 },
                 None => Row {
-                    text: format!("{:03}  ----", slot + 1),
+                    text: format!("{:03}  {nodata}", slot + 1),
                     enabled: saving,
                 },
             })
@@ -291,11 +313,7 @@ impl SlotMenu {
         Self {
             kind,
             overlay: Overlay {
-                title: if saving {
-                    "セーブ".into()
-                } else {
-                    "ロード".into()
-                },
+                title: Self::dialog_title(&machine.gameexe, saving),
                 rows,
                 selected: latest,
                 ..Overlay::default()
@@ -850,5 +868,29 @@ mod tests {
 
         let ok_only = MessageBox::new("Info".into(), "Saved".into(), false);
         assert_eq!(ok_only.results, vec![0]);
+    }
+
+    #[test]
+    fn slot_menu_prefers_localized_gameexe_labels() {
+        let localized = crate::gameexe::Gameexe::parse(
+            "#DLGSAVEMESSAGE_TITLE_STR=\"保存\"\n\
+             #DLGLOADMESSAGE_TITLE_STR=\"读取\"\n\
+             #SAVE_NODATA=\"没有数据\"\n",
+        );
+        assert_eq!(SlotMenu::dialog_title(&localized, true), "保存");
+        assert_eq!(SlotMenu::dialog_title(&localized, false), "读取");
+        assert_eq!(SlotMenu::nodata_label(&localized), "没有数据");
+
+        let syscom_only = crate::gameexe::Gameexe::parse(
+            "#SYSCOM.000=\"存档\"\n#SYSCOM.001=\"读档\"\n",
+        );
+        assert_eq!(SlotMenu::dialog_title(&syscom_only, true), "存档");
+        assert_eq!(SlotMenu::dialog_title(&syscom_only, false), "读档");
+        assert_eq!(SlotMenu::nodata_label(&syscom_only), "----");
+
+        let empty = crate::gameexe::Gameexe::parse("");
+        assert_eq!(SlotMenu::dialog_title(&empty, true), "セーブ");
+        assert_eq!(SlotMenu::dialog_title(&empty, false), "ロード");
+        assert_eq!(SlotMenu::nodata_label(&empty), "----");
     }
 }

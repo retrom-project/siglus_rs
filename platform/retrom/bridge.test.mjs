@@ -39,6 +39,8 @@ async function fixture(failure, hooks = {}) {
     const CachedAudioContext = AudioContext;
     export default async () => {if (failure === "init") throw Error("init failed"); return {memory};};
     export function retrom_resource_key() {return "";}
+    export function launcherClearFonts() {calls.push("fonts:clear");}
+    export function launcherAddFont(bytes) {calls.push("fonts:add:" + bytes.length);}
     export class RetromRenderer {static async create() {return new RetromRenderer();}}
     export class RetromGame {
       static async create() {
@@ -62,6 +64,7 @@ async function fixture(failure, hooks = {}) {
       }
       width() {return 2;} height() {return 2;}
       frame_ptr() {return 4;} frame_len() {return 16;}
+      frame_generation() {return hooks.frameGeneration ? hooks.frameGeneration() : undefined;}
       cursor_visible() {return true;}
       has_save_progress() {return hooks.hasProgress ? Boolean(hooks.hasProgress()) : Boolean(hooks.progress);}
       async step(dt) {calls.push("fb:step:" + (dt > 0)); return hooks.step ? await hooks.step() : false;}
@@ -72,7 +75,17 @@ async function fixture(failure, hooks = {}) {
       pointer(...args) {calls.push("pointer"); return hooks.pointer?.(...args);}
     }
   `);
-  module("./project.mjs", `export const projectView = () => ({exists: () => true, count: () => 0});`);
+  module("./project.mjs", `
+    export const projectView = (_files, _lang, _readFile, overlayRoots = []) => {
+      calls.push("view:" + JSON.stringify(overlayRoots));
+      return {exists: () => true, count: () => 0};
+    };
+    export const resolveOverlayFont = (files, _roots, fontPath) => {
+      const found = files.find(f => f.path === fontPath);
+      if (!found) throw new Error("SIGLUS_OVERLAY_FONT_MISSING");
+      return found;
+    };
+  `);
   module("../wasm/siglus_save_store.js", `
     export class SiglusSaveStore {
       constructor(config) {this.config = config;}
@@ -206,7 +219,8 @@ test("framebuffer engines render via 2D canvas, track native save progress safel
     },
   }, f = await fixture(undefined, hooks);
   const session = await f.create({engine: "avg32", nls: "gbk", language: undefined});
-  assert.equal(f.calls[0], "fb:create:avg32:gbk");
+  assert.ok(f.calls.includes("fonts:clear"));
+  assert.ok(f.calls.includes("fb:create:avg32:gbk"));
   assert.equal(f.drawn.length, 1);
   assert.deepEqual(f.drawn[0].slice(0, 4), [10, 20, 30, 255]);
   assert.equal(session.status().progress, false);
@@ -231,5 +245,44 @@ test("framebuffer engines render via 2D canvas, track native save progress safel
   assert.ok(f.calls.includes("volume:0.5"));
   assert.ok(f.calls.includes("paused:true"));
   assert.ok(f.calls.includes("paused:false"));
+  await session.close();
+});
+
+test("framebuffer bridge forwards overlayRoots and registers overlayFontPath before engine creation", async () => {
+  const f = await fixture();
+  const session = await f.create({
+    engine: "reallive",
+    nls: "gbk",
+    language: undefined,
+    files: [{path: ".retrom/patches/cn/patch.ttf", sizeBytes: 12}],
+    overlayRoots: [".retrom/patches/cn"],
+    overlayFontPath: ".retrom/patches/cn/patch.ttf",
+    readFile: async (_path, _off, len) => new Uint8Array(len).fill(7),
+  });
+  assert.deepEqual(f.calls.slice(0, 4), [
+    'view:[".retrom/patches/cn"]',
+    "fonts:clear",
+    "fonts:add:12",
+    "fb:create:reallive:gbk",
+  ]);
+  await session.close();
+});
+
+test("framebuffer bridge skips redundant putImageData when frame_generation is unchanged", async () => {
+  let gen = 1;
+  const f = await fixture(undefined, {frameGeneration: () => gen});
+  const session = await f.create({engine: "reallive", nls: "auto", language: undefined});
+  assert.equal(f.drawn.length, 1);
+  // Step with unchanged generation: skip redundant canvas upload.
+  f.frame();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.drawn.length, 1);
+  // Step with incremented generation: upload the new frame.
+  gen = 2;
+  f.frame();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.drawn.length, 2);
   await session.close();
 });

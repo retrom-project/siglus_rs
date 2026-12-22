@@ -208,8 +208,10 @@ pub fn bgr(machine: &mut Machine, command: &Command) -> Result<Next> {
             let buf = machine.int_param(command, 0)?;
             let name = machine.str_param(command, 1)?;
             let sys = &mut machine.sys;
-            let image = sys.gfx.load_image(&sys.resources, &name)?;
-            sys.gfx.preloaded.insert(10_000 + buf, (name, image));
+            if sys.resources.read(Kind::Hik, &name).is_none() {
+                let image = sys.gfx.load_image(&sys.resources, &name)?;
+                sys.gfx.preloaded.insert(10_000 + buf, (name, image));
+            }
         }
         2001 => {
             let buf = machine.int_param(command, 0)?;

@@ -133,6 +133,12 @@ pub fn launcher_add_font(bytes: &[u8]) {
     game_fs::add_host_font(bytes.to_vec());
 }
 
+/// Clears dynamically supplied per-session host fonts.
+#[wasm_bindgen(js_name = launcherClearFonts)]
+pub fn launcher_clear_fonts() {
+    game_fs::clear_host_fonts();
+}
+
 /// A RealLive or AVG32 game running in the page.
 #[wasm_bindgen]
 pub struct WebGame {
@@ -269,6 +275,13 @@ impl RetromFramebufferGame {
 
     pub fn frame_len(&self) -> usize {
         self.game.as_ref().map_or(0, |game| game.frame().len())
+    }
+
+    pub fn frame_generation(&self) -> Option<u32> {
+        self.game
+            .as_ref()
+            .and_then(|game| game.frame_generation())
+            .map(|generation| generation as u32)
     }
 
     pub fn has_save_progress(&self) -> bool {

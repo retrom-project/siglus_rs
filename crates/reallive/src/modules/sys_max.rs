@@ -62,7 +62,6 @@ const SWITCHES: &[(u16, u16)] = &[
     (372, 373),   // SET_HINT_READJUMP_ON / OFF
     (1250, 1251), // SET_WINDOWMENU_FILE_ON / OFF
     (1252, 1253), // SET_WINDOWMENU_SYSTEM_ON / OFF
-    (1602, 1603), // CURSORAREA_ON / OFF
     (2400, 2500), // ENABLE / DISENABLE_SYSTEMMENU_OBJECT1
     (2401, 2501), // ... _OBJECT2
     (2403, 2503), // ... _WAIPKEYJUMP
@@ -480,14 +479,61 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         }
         // CG table
         1505..=1510 | 1800..=1853 => cg_table(machine, command)?,
-        // CURSORAREA_*: keyboard navigation areas of the original's UI.
-        1600 | 1601 => {}
-        1610 => {
-            let (x, y) = machine.sys.input.mouse;
-            write_ints(machine, command, 0, &[x, y])?;
-            machine.store = -1;
+        // CURSORAREA_*: `.ARD` click-area maps (title, save/load, CG/music UI).
+        1600 => {
+            let name = machine.str_param(command, 0)?;
+            let loaded = machine
+                .sys
+                .resources
+                .read(crate::resource::Kind::Ard, &name)
+                .and_then(|bytes| crate::ard::AreaMap::parse(&bytes).ok());
+            machine.sys.area_map = loaded;
+            machine.sys.area_map_enabled = true;
         }
-        1620 => machine.store = -1,
+        1601 => {
+            machine.sys.area_map = None;
+        }
+        1602 => {
+            machine.sys.area_map_enabled = true;
+            machine.sys.remembered.insert(1602, 1);
+        }
+        1603 => {
+            machine.sys.area_map_enabled = false;
+            machine.sys.remembered.insert(1602, 0);
+        }
+        1610 | 1620 => {
+            let mut polled_mouse = false;
+            let (x, y) = if command.params.len() >= 2 {
+                if opcode == 1610 && machine.int_target_param(command, 0).is_ok() {
+                    let (mx, my) = machine.sys.input.mouse;
+                    write_ints(machine, command, 0, &[mx, my])?;
+                    polled_mouse = true;
+                    (mx, my)
+                } else {
+                    (
+                        machine.int_param(command, 0)?,
+                        machine.int_param(command, 1)?,
+                    )
+                }
+            } else {
+                polled_mouse = true;
+                machine.sys.input.mouse
+            };
+            machine.store = if machine.sys.area_map_enabled {
+                if let Some(map) = machine.sys.area_map.as_ref() {
+                    let sw = machine.sys.gfx.width.max(0) as u32;
+                    let sh = machine.sys.gfx.height.max(0) as u32;
+                    map.area_at(x, y, sw, sh)
+                } else {
+                    -1
+                }
+            } else {
+                -1
+            };
+            if polled_mouse {
+                machine.note_frame_poll(i32::from(opcode));
+            }
+        }
         // EDITBOX_*_GET: key events of text boxes.
         1712..=1715 => {
             let slot = (opcode - 1712) as usize;

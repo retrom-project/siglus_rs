@@ -23,6 +23,8 @@ use kira::OutputDestination;
 #[cfg(not(target_os = "horizon"))]
 use kira::clock::clock_info::ClockInfoProvider;
 #[cfg(not(target_os = "horizon"))]
+use kira::effect::Effect as KiraEffect;
+#[cfg(not(target_os = "horizon"))]
 use kira::Frame;
 #[cfg(not(target_os = "horizon"))]
 use kira::manager::backend::DefaultBackend;
@@ -34,6 +36,8 @@ use kira::modulator::value_provider::ModulatorValueProvider;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 #[cfg(not(target_os = "horizon"))]
 use kira::sound::{Sound as KiraSound, SoundData as KiraSoundData};
+#[cfg(not(target_os = "horizon"))]
+use kira::track::TrackBuilder;
 #[cfg(not(target_os = "horizon"))]
 use kira::tween::Tween;
 
@@ -89,6 +93,70 @@ impl Pcm {
         wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
         wav.extend_from_slice(&data);
         wav
+    }
+
+    /// Converts 16-bit interleaved PCM directly into stereo Kira [`Frame`]s
+    /// without an intermediate RIFF WAVE encode + Symphonia decode round-trip.
+    #[cfg(not(target_os = "horizon"))]
+    pub fn to_kira_frames(&self) -> Arc<[Frame]> {
+        const SCALE: f32 = 1.0 / 32768.0;
+        let ch = usize::from(self.channels.max(1));
+        let count = self.frames();
+        let mut frames = Vec::with_capacity(count);
+        if ch == 1 {
+            for &s in &self.samples[..count] {
+                let v = f32::from(s) * SCALE;
+                frames.push(Frame::new(v, v));
+            }
+        } else {
+            for chunk in self.samples.chunks_exact(ch) {
+                frames.push(Frame::new(
+                    f32::from(chunk[0]) * SCALE,
+                    f32::from(chunk[1]) * SCALE,
+                ));
+            }
+        }
+        Arc::from(frames)
+    }
+}
+
+/// Zero-latency soft-clipping safety limiter on the master bus.
+/// Leaves signals within `[-0.85, 0.85]` untouched (`1:1` linear) and smoothly
+/// saturates summed peaks above `0.85` into `[-0.985, 0.985]` so overlapping
+/// BGM + SE + WAV + KOE channels never hard-clip in WebAudio/DAC output.
+#[cfg(not(target_os = "horizon"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct SoftLimiter;
+
+#[cfg(not(target_os = "horizon"))]
+impl SoftLimiter {
+    #[inline]
+    fn shape(sample: f32) -> f32 {
+        if !sample.is_finite() {
+            return 0.0;
+        }
+        const KNEE: f32 = 0.85;
+        const HEADROOM: f32 = 0.135;
+        let abs = sample.abs();
+        if abs <= KNEE {
+            sample
+        } else {
+            let over = (abs - KNEE) / HEADROOM;
+            sample.signum() * (KNEE + HEADROOM * over.tanh())
+        }
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+impl KiraEffect for SoftLimiter {
+    fn process(
+        &mut self,
+        input: Frame,
+        _dt: f64,
+        _clock_info_provider: &ClockInfoProvider,
+        _modulator_value_provider: &ModulatorValueProvider,
+    ) -> Frame {
+        Frame::new(Self::shape(input.left), Self::shape(input.right))
     }
 }
 
@@ -486,6 +554,9 @@ struct MovieStreamState {
     rate: u32,
     volume: f64,
     paused: bool,
+    /// Waits for initial movie prebuffer so sample 0 starts in lockstep with
+    /// video frame 0 instead of draining immediately into silence.
+    primed: bool,
     stopped: bool,
     frames: VecDeque<[f32; 2]>,
 }
@@ -495,14 +566,22 @@ impl MovieStreamState {
     /// Bound queued movie PCM (~6 seconds at 48 kHz) so memory stays flat.
     const MAX_FRAMES: usize = 48_000 * 6;
 
-    fn new(rate: u32, volume: f64, paused: bool) -> Self {
+    fn new(rate: u32, volume: f64, paused: bool, primed: bool) -> Self {
         Self {
             rate,
             volume,
             paused,
+            primed,
             stopped: false,
-            frames: VecDeque::with_capacity(16_384),
+            frames: VecDeque::with_capacity(48_000),
         }
+    }
+
+    fn buffered_ms(&self) -> u64 {
+        if self.rate == 0 {
+            return 0;
+        }
+        (self.frames.len() as u64 * 1000) / u64::from(self.rate)
     }
 
     fn push_interleaved(&mut self, channels: u16, samples: &[f32]) {
@@ -576,17 +655,27 @@ impl KiraSound for MovieStreamSound {
             self.stopped = true;
             return Frame::ZERO;
         }
-        if state.paused {
+        if state.paused || !state.primed {
             return Frame::ZERO;
         }
         if !self.has_samples {
-            let Some(first) = state.frames.pop_front() else {
+            if let Some(first) = state.frames.pop_front() {
+                self.current = first;
+                self.next = state.frames.front().copied().unwrap_or(first);
+                self.has_samples = true;
+                self.phase = 0.0;
+            } else {
+                // Smoothly decay any residual level on brief underruns instead
+                // of snapping to 0.0 in one sample (which produces a click).
+                if self.current[0].abs() > 1e-5 || self.current[1].abs() > 1e-5 {
+                    self.current[0] *= 0.95;
+                    self.current[1] *= 0.95;
+                    let vol = state.volume as f32;
+                    return Frame::new(self.current[0] * vol, self.current[1] * vol);
+                }
+                self.current = [0.0, 0.0];
                 return Frame::ZERO;
-            };
-            self.current = first;
-            self.next = state.frames.front().copied().unwrap_or(first);
-            self.has_samples = true;
-            self.phase = 0.0;
+            }
         }
         let t = self.phase as f32;
         let vol = state.volume as f32;
@@ -646,6 +735,9 @@ pub struct Sound {
     host_volume: f64,
     host_paused: bool,
     voices: HashMap<i32, VoiceArchive>,
+    #[cfg(not(target_os = "horizon"))]
+    cache: HashMap<(Kind, String), (Pcm, Arc<[Frame]>)>,
+    #[cfg(target_os = "horizon")]
     cache: HashMap<(Kind, String), Pcm>,
     /// Last applied device volumes, to avoid redundant updates.
     applied: Vec<f64>,
@@ -707,7 +799,10 @@ impl Sound {
         Self {
             #[cfg(not(target_os = "horizon"))]
             manager: if device && std::env::var_os("REALLIVE_NO_AUDIO").is_none() {
-                AudioManager::new(AudioManagerSettings::default()).ok()
+                let mut settings = AudioManagerSettings::default();
+                settings.main_track_builder =
+                    TrackBuilder::new().with_built_effect(Box::new(SoftLimiter));
+                AudioManager::new(settings).ok()
             } else {
                 None
             },
@@ -788,6 +883,36 @@ impl Sound {
         }
     }
 
+    #[cfg(not(target_os = "horizon"))]
+    fn load_with_frames(
+        &mut self,
+        resources: &Resources,
+        kind: Kind,
+        name: &str,
+    ) -> Result<(Pcm, Option<Arc<[Frame]>>)> {
+        let key = (kind, name.to_lowercase());
+        if let Some((pcm, frames)) = self.cache.get(&key) {
+            return Ok((pcm.clone(), Some(frames.clone())));
+        }
+        let path = resources
+            .find(kind, name)
+            .with_context(|| format!("reallive: sound {name:?} not found"))?;
+        let pcm = decode(game_fs::read(&path)?)
+            .with_context(|| format!("reallive: cannot decode {}", path.display()))?;
+        // Keep short effects (and their pre-converted Kira frames); long music
+        // streams are decoded on demand so memory stays bounded.
+        if pcm.samples.len() < 2_000_000 {
+            if self.cache.len() > 64 {
+                self.cache.clear();
+            }
+            let frames = pcm.to_kira_frames();
+            self.cache.insert(key, (pcm.clone(), frames.clone()));
+            return Ok((pcm, Some(frames)));
+        }
+        Ok((pcm, None))
+    }
+
+    #[cfg(target_os = "horizon")]
     fn load(&mut self, resources: &Resources, kind: Kind, name: &str) -> Result<Pcm> {
         let key = (kind, name.to_lowercase());
         if let Some(pcm) = self.cache.get(&key) {
@@ -798,7 +923,6 @@ impl Sound {
             .with_context(|| format!("reallive: sound {name:?} not found"))?;
         let pcm = decode(game_fs::read(&path)?)
             .with_context(|| format!("reallive: cannot decode {}", path.display()))?;
-        // Keep short effects; music is decoded again when needed.
         if pcm.samples.len() < 2_000_000 {
             if self.cache.len() > 64 {
                 self.cache.clear();
@@ -809,10 +933,18 @@ impl Sound {
     }
 
     #[allow(unused_variables)]
-    fn start(&mut self, pcm: &Pcm, looped: bool, volume: f64, fade_in: u64, now: u64) -> Voice {
+    fn start(
+        &mut self,
+        pcm: &Pcm,
+        #[cfg(not(target_os = "horizon"))] prebuilt_frames: Option<Arc<[Frame]>>,
+        looped: bool,
+        volume: f64,
+        fade_in: u64,
+        now: u64,
+    ) -> Voice {
         #[cfg(not(target_os = "horizon"))]
         let handle = self.manager.as_mut().and_then(|manager| {
-            let data = StaticSoundData::from_cursor(std::io::Cursor::new(pcm.to_wav())).ok()?;
+            let frames = prebuilt_frames.unwrap_or_else(|| pcm.to_kira_frames());
             let mut settings = StaticSoundSettings::new().volume(volume);
             if looped {
                 let start = pcm.loop_start.unwrap_or(0) as f64 / f64::from(pcm.rate.max(1));
@@ -821,7 +953,13 @@ impl Sound {
             if fade_in > 0 {
                 settings = settings.fade_in_tween(tween(fade_in));
             }
-            let mut handle = manager.play(data.with_settings(settings)).ok()?;
+            let data = StaticSoundData {
+                sample_rate: pcm.rate.max(1),
+                frames,
+                settings,
+                slice: None,
+            };
+            let mut handle = manager.play(data).ok()?;
             if self.host_paused {
                 handle.pause(Tween::default());
             }
@@ -866,6 +1004,9 @@ impl Sound {
 
     fn bgm_pcm(&mut self, resources: &Resources, name: &str) -> Result<Pcm> {
         if let Some(track) = self.tracks.get(&name.to_lowercase()).cloned() {
+            #[cfg(not(target_os = "horizon"))]
+            let (mut pcm, _) = self.load_with_frames(resources, Kind::Bgm, &track.file)?;
+            #[cfg(target_os = "horizon")]
             let mut pcm = self.load(resources, Kind::Bgm, &track.file)?;
             let from = track.from.max(0) as usize;
             let to = if track.to <= 0 {
@@ -877,6 +1018,11 @@ impl Sound {
             pcm.loop_start = Some((track.looped_from.max(0) as usize).saturating_sub(from));
             return Ok(pcm);
         }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            Ok(self.load_with_frames(resources, Kind::Bgm, name)?.0)
+        }
+        #[cfg(target_os = "horizon")]
         self.load(resources, Kind::Bgm, name)
     }
 
@@ -931,7 +1077,11 @@ impl Sound {
             pcm.loop_start = pcm.loop_start.map(|start| start.saturating_sub(frame));
         }
         let volume = self.volume_of(settings, channel::BGM, now, self.bgm_volume.value(now));
-        self.bgm = Some(self.start(&pcm, looped, volume, fade_in, now));
+        #[cfg(not(target_os = "horizon"))]
+        let voice = self.start(&pcm, None, looped, volume, fade_in, now);
+        #[cfg(target_os = "horizon")]
+        let voice = self.start(&pcm, looped, volume, fade_in, now);
+        self.bgm = Some(voice);
         Ok(())
     }
 
@@ -1080,6 +1230,9 @@ impl Sound {
                 .unwrap_or(0),
         };
         Self::stop(self.wav[index].take(), 0);
+        #[cfg(not(target_os = "horizon"))]
+        let (pcm, frames) = self.load_with_frames(resources, Kind::Wav, name)?;
+        #[cfg(target_os = "horizon")]
         let pcm = self.load(resources, Kind::Wav, name)?;
         let volume = self.volume_of(
             settings,
@@ -1087,7 +1240,11 @@ impl Sound {
             now,
             self.wav_volume[index].value(now),
         );
-        self.wav[index] = Some(self.start(&pcm, looped, volume, fade_in, now));
+        #[cfg(not(target_os = "horizon"))]
+        let voice = self.start(&pcm, frames, looped, volume, fade_in, now);
+        #[cfg(target_os = "horizon")]
+        let voice = self.start(&pcm, looped, volume, fade_in, now);
+        self.wav[index] = Some(voice);
         self.wav_names[index] = (name.to_owned(), looped);
         Ok(index)
     }
@@ -1143,9 +1300,15 @@ impl Sound {
         if file.is_empty() {
             return Ok(());
         }
+        #[cfg(not(target_os = "horizon"))]
+        let (pcm, frames) = self.load_with_frames(resources, Kind::Wav, &file)?;
+        #[cfg(target_os = "horizon")]
         let pcm = self.load(resources, Kind::Wav, &file)?;
         let volume = self.volume_of(settings, channel::SE, now, self.se_volume.value(now));
         self.se.retain(|v| v.playing(now));
+        #[cfg(not(target_os = "horizon"))]
+        let voice = self.start(&pcm, frames, false, volume, 0, now);
+        #[cfg(target_os = "horizon")]
         let voice = self.start(&pcm, false, volume, 0, now);
         self.se.push(voice);
         Ok(())
@@ -1195,7 +1358,11 @@ impl Sound {
         }
         let pcm = self.voice_pcm(resources, id)?;
         let volume = self.volume_of(settings, channel::KOE, now, self.koe_volume.value(now));
-        self.koe = Some(self.start(&pcm, false, volume, 0, now));
+        #[cfg(not(target_os = "horizon"))]
+        let voice = self.start(&pcm, None, false, volume, 0, now);
+        #[cfg(target_os = "horizon")]
+        let voice = self.start(&pcm, false, volume, 0, now);
+        self.koe = Some(voice);
         Ok(())
     }
 
@@ -1221,7 +1388,11 @@ impl Sound {
     pub fn movie_play(&mut self, settings: &Settings, now: u64, pcm: &Pcm) {
         self.movie_stop();
         let volume = self.volume_of(settings, channel::BGM, now, 255);
-        self.movie = Some(self.start(pcm, false, volume, 0, now));
+        #[cfg(not(target_os = "horizon"))]
+        let voice = self.start(pcm, None, false, volume, 0, now);
+        #[cfg(target_os = "horizon")]
+        let voice = self.start(pcm, false, volume, 0, now);
+        self.movie = Some(voice);
     }
 
     /// Appends decoded stereo/mono PCM frames to a live streaming movie sound
@@ -1235,6 +1406,7 @@ impl Sound {
         rate: u32,
         channels: u16,
         samples: &[f32],
+        primed: bool,
     ) {
         if rate == 0 || channels == 0 || samples.is_empty() {
             return;
@@ -1256,6 +1428,7 @@ impl Sound {
                     rate,
                     volume,
                     self.host_paused,
+                    primed,
                 )));
                 let data = MovieStreamData {
                     state: state.clone(),
@@ -1271,9 +1444,36 @@ impl Sound {
             {
                 state.volume = volume;
                 state.paused = self.host_paused;
+                if primed {
+                    state.primed = true;
+                }
                 state.push_interleaved(channels, samples);
             }
         }
+    }
+
+    /// Marks the active stepped movie audio stream as ready to drain once
+    /// video frame 0 starts (or EOF is reached).
+    #[allow(unused_variables)]
+    pub fn movie_stream_set_primed(&mut self, primed: bool) {
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(stream) = &self.movie_stream
+            && let Ok(mut state) = stream.lock()
+        {
+            state.primed = primed;
+        }
+    }
+
+    /// Milliseconds of PCM currently queued in the active stepped movie stream.
+    pub fn movie_stream_buffered_ms(&self) -> u64 {
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(stream) = &self.movie_stream
+            && let Ok(state) = stream.lock()
+            && !state.stopped
+        {
+            return state.buffered_ms();
+        }
+        0
     }
 
     pub fn movie_stop(&mut self) {
@@ -1481,5 +1681,62 @@ mod tests {
         assert_eq!(pcm.rate, 22_050);
         assert_eq!(pcm.samples.len(), 0x400);
         let _ = game_fs::remove_file(&path);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn soft_limiter_preserves_normal_levels_and_prevents_hard_clipping() {
+        // Linear 1:1 below the 0.85 knee.
+        for &x in &[-0.85f32, -0.5, 0.0, 0.25, 0.85] {
+            assert!((SoftLimiter::shape(x) - x).abs() < 1e-6);
+        }
+        // Heavy multi-channel sum (e.g. full-scale BGM + SE + KOE = 2.5) stays
+        // smoothly bounded strictly below 1.0 without hard-clipping.
+        let loud = SoftLimiter::shape(2.5);
+        assert!(loud > 0.95 && loud < 0.99, "got {loud}");
+        assert!((SoftLimiter::shape(-2.5) + loud).abs() < 1e-6);
+        // Non-finite samples sanitize to silence.
+        assert_eq!(SoftLimiter::shape(f32::NAN), 0.0);
+        assert_eq!(SoftLimiter::shape(f32::INFINITY), 0.0);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn pcm_converts_directly_to_kira_frames() {
+        let mono = Pcm {
+            rate: 22_050,
+            channels: 1,
+            samples: vec![0, 16_384, -32_768],
+            loop_start: None,
+        };
+        let frames = mono.to_kira_frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0], Frame::new(0.0, 0.0));
+        assert!((frames[1].left - 0.5).abs() < 1e-6 && frames[1].right == frames[1].left);
+        assert!((frames[2].left + 1.0).abs() < 1e-6);
+
+        let stereo = Pcm {
+            rate: 44_100,
+            channels: 2,
+            samples: vec![16_384, -16_384],
+            loop_start: None,
+        };
+        let frames = stereo.to_kira_frames();
+        assert_eq!(frames.len(), 1);
+        assert!((frames[0].left - 0.5).abs() < 1e-6);
+        assert!((frames[0].right + 0.5).abs() < 1e-6);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn movie_stream_state_tracks_buffered_ms_and_waits_until_primed() {
+        let mut state = MovieStreamState::new(48_000, 1.0, false, false);
+        // Push 24,000 stereo frames = 500 ms at 48 kHz.
+        let samples = vec![0.25f32; 24_000 * 2];
+        state.push_interleaved(2, &samples);
+        assert_eq!(state.buffered_ms(), 500);
+        assert!(!state.primed);
+        state.primed = true;
+        assert!(state.primed);
     }
 }

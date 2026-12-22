@@ -179,8 +179,20 @@ impl LongOp for TransitionOp {
         }
         let t = (now - self.start) as f64 / time as f64;
         let t = crate::effects::eased(self.transition.style, t);
-        let frame = crate::effects::render(&self.transition, t, &self.before, &self.after);
-        machine.sys.gfx.transition_frame = Some(std::rc::Rc::new(frame));
+        let mut frame = machine
+            .sys
+            .gfx
+            .transition_frame
+            .take()
+            .unwrap_or_else(|| std::rc::Rc::new(crate::surface::Surface::new(0, 0)));
+        crate::effects::render_into(
+            &self.transition,
+            t,
+            &self.before,
+            &self.after,
+            std::rc::Rc::make_mut(&mut frame),
+        );
+        machine.sys.gfx.transition_frame = Some(frame);
         Ok(false)
     }
 
@@ -287,10 +299,17 @@ impl LongOp for FlashOp {
             machine.sys.gfx.dirty = true;
             return Ok(true);
         }
-        let mut frame = crate::screen::compose_scene(&mut machine.sys);
-        let rect = self.rect.unwrap_or(frame.rect());
-        frame.fill(rect, self.colour, 255);
-        machine.sys.gfx.transition_frame = Some(std::rc::Rc::new(frame));
+        let mut frame = machine
+            .sys
+            .gfx
+            .transition_frame
+            .take()
+            .unwrap_or_else(|| std::rc::Rc::new(crate::surface::Surface::new(0, 0)));
+        let surface = std::rc::Rc::make_mut(&mut frame);
+        crate::screen::compose_layers_into(&mut machine.sys, true, surface);
+        let rect = self.rect.unwrap_or(surface.rect());
+        surface.fill(rect, self.colour, 255);
+        machine.sys.gfx.transition_frame = Some(frame);
         Ok(false)
     }
 

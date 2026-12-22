@@ -140,10 +140,11 @@ fn read_display(machine: &mut Machine, args: &Args, at: usize, end: usize) -> Re
     let mut dest = (values[4], values[5]);
     match rest {
         2 => transition.opacity = args.int(machine, at + 1)?,
-        6 | 7 => {
+        // `sel, area(4), dx, dy[, alpha]` is 7 or 8 parameters starting at `at`.
+        7 | 8 => {
             src = Some(args.rect(machine, at + 1)?);
             dest = (args.int(machine, at + 5)?, args.int(machine, at + 6)?);
-            if rest == 7 {
+            if rest == 8 {
                 transition.opacity = args.int(machine, at + 7)?;
             }
         }
@@ -1085,4 +1086,85 @@ fn read_fade(machine: &mut Machine, args: &Args) -> Result<(Option<Rect>, [u8; 4
             (Some(rect), colour, time)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{self, Archive};
+    use crate::bytecode::{Opcode, Param};
+    use crate::gameexe::Gameexe;
+    use crate::nls::Nls;
+    use crate::scenario;
+    use crate::system::System;
+    use std::rc::Rc;
+
+    fn test_machine() -> Machine {
+        let dir = std::env::temp_dir().join(format!("reallive-grp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let seen_path = dir.join("SEEN.TXT");
+        let empty_scenario = scenario::build(&[0x0a, 0, 0], &[], &[]);
+        std::fs::write(&seen_path, archive::build(&[(1, empty_scenario)])).unwrap();
+        let archive = Rc::new(Archive::open(&seen_path, "", Nls::Sjis).unwrap());
+        let gameexe = Rc::new(Gameexe::parse("#SEL.001=0,0,799,599,0,0,500,0,0,0,0,0,0,0,200,0\n"));
+        let sys = System::default();
+        Machine::new(archive, gameexe, sys).unwrap()
+    }
+
+    fn int_param(value: i32) -> Param {
+        Param {
+            raw: Vec::new(),
+            value: Expr::Int(value),
+        }
+    }
+
+    #[test]
+    fn read_display_accepts_seven_and_eight_parameter_area_forms() {
+        let mut machine = test_machine();
+        // `grpOpen(file, sel, x1, y1, x2, y2, dx, dy)` => at=1, end=8, rest=7
+        let cmd7 = Command {
+            op: Opcode {
+                modtype: 1,
+                module: 33,
+                opcode: 76,
+                overload: 0,
+            },
+            argc: 8,
+            params: vec![
+                Param {
+                    raw: Vec::new(),
+                    value: Expr::Str(b"BG01".to_vec()),
+                },
+                int_param(1),
+                int_param(10),
+                int_param(20),
+                int_param(109),
+                int_param(219),
+                int_param(30),
+                int_param(40),
+            ],
+            kind: crate::bytecode::CommandKind::Plain,
+        };
+        let args7 = Args {
+            command: &cmd7,
+            rec: false,
+        };
+        let disp7 = read_display(&mut machine, &args7, 1, 8).unwrap();
+        assert_eq!(disp7.src, Some(Rect::new(10, 20, 100, 200)));
+        assert_eq!(disp7.dest, (30, 40));
+        assert_eq!(disp7.transition.opacity, 200);
+
+        // `grpOpen(file, sel, x1, y1, x2, y2, dx, dy, alpha)` => at=1, end=9, rest=8
+        let mut cmd8 = cmd7.clone();
+        cmd8.argc = 9;
+        cmd8.params.push(int_param(128));
+        let args8 = Args {
+            command: &cmd8,
+            rec: false,
+        };
+        let disp8 = read_display(&mut machine, &args8, 1, 9).unwrap();
+        assert_eq!(disp8.src, Some(Rect::new(10, 20, 100, 200)));
+        assert_eq!(disp8.dest, (30, 40));
+        assert_eq!(disp8.transition.opacity, 128);
+    }
 }

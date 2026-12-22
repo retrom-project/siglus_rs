@@ -208,7 +208,9 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 textout::clear_window(&mut machine.sys, index);
             }
         }
-        170 => show_background(machine)?,
+        // msgHideAllTemp: immediately hide all text windows without clearing
+        // text or blocking for a click (unlike 0:4:1000 ShowBackground).
+        170 => hide_all_windows_temp(machine),
         201 => hard_break(machine),
         300 => {
             let state = &mut machine.sys.text.states[active];
@@ -369,9 +371,66 @@ impl crate::machine::LongOp for ShowBackground {
     }
 }
 
-/// `ShowBackground()` / `msgHideAllTemp`.
+/// `msgHideAllTemp` (`0:3:170`): hides all text windows immediately without
+/// clearing their contents or pausing for user input.
+pub fn hide_all_windows_temp(machine: &mut Machine) {
+    for state in &mut machine.sys.text.states {
+        state.visible = false;
+        state.animation = None;
+    }
+    machine.sys.gfx.dirty = true;
+}
+
+/// `ShowBackground()` (`0:4:1000`): hides text windows until a click or key.
 pub fn show_background(machine: &mut Machine) -> Result<()> {
     machine.sys.text.hidden_temporarily = true;
     machine.push_long_op(Box::new(ShowBackground));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::{Opcode, asm};
+    use crate::engine::{Engine, EngineOptions};
+    use crate::input::{Button, InputEvent};
+
+    #[test]
+    fn msg_hide_all_temp_hides_immediately_without_click_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-msghide-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Gameexe.ini"), "#SCREENSIZE_MOD=0\n").unwrap();
+
+        let mut code = asm::marker(0);
+        code.extend(crate::expr::encode::quoted(b"Hello"));
+        code.extend(asm::command(Opcode::new(0, 3, 152, 0), 0, &[])); // msgClear
+        code.extend(asm::command(Opcode::new(0, 3, 170, 0), 0, &[])); // msgHideAllTemp
+        code.extend(asm::command(Opcode::new(1, 4, 100, 0), 1, &[crate::expr::encode::int(500)])); // wait(500)
+        code.extend(asm::line(1));
+
+        let seen0 = crate::scenario::build(&code, &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let mut engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        engine.machine.sys.settings.message_no_wait = true;
+        engine.tick(16);
+        // Must advance straight through msgHideAllTemp into wait(500) with window hidden.
+        assert_eq!(engine.machine.current_long_op().map(|op| op.name()), Some("wait"));
+        assert!(!engine.machine.sys.text.states[0].visible);
+        assert!(!engine.machine.sys.text.hidden_temporarily);
+
+        // Rapid clicking during the wait must NOT pop the empty text box back up.
+        engine.input(InputEvent::Press(Button::Left));
+        engine.input(InputEvent::Release(Button::Left));
+        engine.tick(16);
+        assert!(!engine.machine.sys.text.states[0].visible);
+    }
 }

@@ -659,8 +659,8 @@ fn unpack16(
             }
         }
 
-        // Write i16 little-endian.
-        let s = (*nowsmp_ref as i16).to_le_bytes();
+        // Clamp to 16-bit PCM range before encoding to prevent wrap-around clicks.
+        let s = ((*nowsmp_ref).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
         let o = (i as usize) * 2;
         dst_le_i16[o] = s[0];
         dst_le_i16[o + 1] = s[1];

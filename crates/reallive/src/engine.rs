@@ -63,10 +63,26 @@ fn find_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
-/// Locates `Gameexe.ini` or a renamed root `*.ini` containing `#`-directives.
-fn find_gameexe_ini(root: &Path) -> Option<PathBuf> {
+/// Locates `Gameexe.ini` (or localized `Gameexe.gbk` / `Gameexe.chs` when
+/// Shift-JIS is not forced) or a renamed root `*.ini` containing `#`-directives.
+fn find_gameexe_ini(root: &Path, explicit_nls: Option<Nls>) -> Option<PathBuf> {
+    let prefer_localized = explicit_nls != Some(Nls::Sjis);
+    if prefer_localized {
+        for localized in ["Gameexe.gbk", "Gameexe.chs"] {
+            if let Some(found) = find_case_insensitive(root, localized) {
+                return Some(found);
+            }
+        }
+    }
     if let Some(exact) = find_case_insensitive(root, "Gameexe.ini") {
         return Some(exact);
+    }
+    if !prefer_localized {
+        for localized in ["Gameexe.gbk", "Gameexe.chs"] {
+            if let Some(found) = find_case_insensitive(root, localized) {
+                return Some(found);
+            }
+        }
     }
     let mut candidates: Vec<PathBuf> = game_fs::read_dir(root)
         .ok()?
@@ -99,6 +115,17 @@ fn find_gameexe_ini(root: &Path) -> Option<PathBuf> {
             .count();
         directives >= 2
     })
+}
+
+/// Returns the `#FOLDNAME.TXT` folder directory when it exists under `root`.
+fn configured_txt_dir(root: &Path, gameexe: &Gameexe) -> Option<PathBuf> {
+    let entry = gameexe.get("FOLDNAME.TXT")?;
+    let folder = entry.strs().first().copied().unwrap_or("");
+    if folder.is_empty() {
+        return None;
+    }
+    let dir = find_case_insensitive(root, folder)?;
+    game_fs::is_dir(&dir).then_some(dir)
 }
 
 /// `SEEN.CHS` / `SEEN.TXT`: `#FOLDNAME.TXT` names its folder and file; the
@@ -145,6 +172,8 @@ pub struct Engine {
     pub machine: Machine,
     /// The last frame shown (manual drawing mode repeats it).
     shown: Option<Surface>,
+    /// Incremented whenever `shown` is newly composed.
+    frame_generation: u64,
     /// Game files the script asked to open (`shell`, e.g. its manual);
     /// the host decides what to do with them.
     pub files_to_open: Vec<PathBuf>,
@@ -161,9 +190,17 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     pub fn open(options: EngineOptions) -> Result<Self> {
         let root = options.root.clone();
-        let ini = find_gameexe_ini(&root)
+        let ini = find_gameexe_ini(&root, options.nls)
             .with_context(|| format!("reallive: no Gameexe.ini in {}", root.display()))?;
-        let configured = options.nls.unwrap_or_default();
+        let is_gbk_ini = ini
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("gbk") || ext.eq_ignore_ascii_case("chs")
+            });
+        let configured = options
+            .nls
+            .unwrap_or(if is_gbk_ini { Nls::Gbk } else { Nls::Sjis });
         let gameexe = Gameexe::open(&ini, configured)?;
         let seen = find_archive(&root, &gameexe, options.nls)
             .with_context(|| format!("reallive: no SEEN.TXT under {}", root.display()))?;
@@ -172,15 +209,18 @@ impl Engine {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"));
         let regname = gameexe.str("REGNAME").unwrap_or("").to_owned();
-        let mut archive = Archive::open(&seen, &regname, configured)?;
+        let extra_loose_dirs: Vec<PathBuf> = configured_txt_dir(&root, &gameexe).into_iter().collect();
+        let mut archive = Archive::open_with_loose_dirs(&seen, &extra_loose_dirs, &regname, configured)?;
         let nls = match options.nls {
             Some(nls) => nls,
-            None => archive
-                .probable_encoding()
-                .unwrap_or(if is_chs_archive { Nls::Gbk } else { configured }),
+            None => archive.probable_encoding().unwrap_or(if is_chs_archive || is_gbk_ini {
+                Nls::Gbk
+            } else {
+                configured
+            }),
         };
         let gameexe = if nls != configured {
-            archive = Archive::open(&seen, &regname, nls)?;
+            archive = Archive::open_with_loose_dirs(&seen, &extra_loose_dirs, &regname, nls)?;
             Gameexe::open(&ini, nls)?
         } else {
             gameexe
@@ -205,6 +245,7 @@ impl Engine {
         Ok(Self {
             machine,
             shown: None,
+            frame_generation: 0,
             files_to_open: Vec::new(),
         })
     }
@@ -290,41 +331,69 @@ impl Engine {
     }
 
     pub fn render(&mut self) -> Surface {
+        self.render_in_place();
+        self.shown
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Surface::new(0, 0))
+    }
+
+    /// Pre-allocates the internal frame buffer at the current screen size so
+    /// [`Self::frame_rgba`] always has valid dimensions even before the first
+    /// render, without consuming `refresh_requested`.
+    pub fn alloc_frame_buffer(&mut self) {
+        let (w, h) = (self.machine.sys.gfx.width, self.machine.sys.gfx.height);
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|s| s.width != w || s.height != h)
+        {
+            self.shown = Some(Surface::new(w, h));
+        }
+    }
+
+    /// Composes into the internal frame buffer (reusing its allocation) and
+    /// returns the current RGBA8 bytes without an extra full-frame copy.
+    pub fn render_in_place(&mut self) -> &[u8] {
         let has_overlay = self.machine.sys.ui.overlay.is_some()
-            || self.machine.sys.text.backlog_view.is_some();
+            || self.machine.sys.text.backlog_view.is_some()
+            || self.machine.sys.movie.is_some();
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
-        if manual && !refresh && !has_overlay && gfx.transition_frame.is_none() {
-            if let Some(frame) = &self.shown {
-                return frame.clone();
-            }
+        if !manual
+            || refresh
+            || has_overlay
+            || gfx.transition_frame.is_some()
+            || self.frame_generation == 0
+            || self.shown.is_none()
+        {
+            let mut buf = self.shown.take().unwrap_or_else(|| Surface::new(0, 0));
+            crate::screen::compose_into(&mut self.machine.sys, &mut buf);
+            self.shown = Some(buf);
+            self.frame_generation = self.frame_generation.wrapping_add(1);
         }
-        let frame = crate::screen::compose(&mut self.machine.sys);
-        self.shown = Some(frame.clone());
-        frame
+        self.frame_rgba()
+    }
+
+    /// The last rendered RGBA8 frame buffer.
+    pub fn frame_rgba(&self) -> &[u8] {
+        self.shown.as_ref().map_or(&[], |frame| frame.rgba.as_slice())
+    }
+
+    /// Monotonic counter incremented each time a new frame is composed.
+    pub fn frame_generation(&self) -> u64 {
+        self.frame_generation
     }
 
     /// Writes the current RGBA8 frame into `rgba`, reusing its allocation and
     /// skipping redundant full-frame allocations/clones across frames.
     pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
-        let has_overlay = self.machine.sys.ui.overlay.is_some()
-            || self.machine.sys.text.backlog_view.is_some();
-        let gfx = &mut self.machine.sys.gfx;
-        let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
-        let refresh = std::mem::take(&mut gfx.refresh_requested);
-        if !manual || refresh || has_overlay || gfx.transition_frame.is_some() || self.shown.is_none()
-        {
-            let mut buf = self.shown.take().unwrap_or_else(|| Surface::new(0, 0));
-            crate::screen::compose_into(&mut self.machine.sys, &mut buf);
-            self.shown = Some(buf);
+        let src = self.render_in_place();
+        if rgba.len() != src.len() {
+            rgba.resize(src.len(), 0);
         }
-        if let Some(frame) = &self.shown {
-            if rgba.len() != frame.rgba.len() {
-                rgba.resize(frame.rgba.len(), 0);
-            }
-            rgba.copy_from_slice(&frame.rgba);
-        }
+        rgba.copy_from_slice(src);
     }
 
     pub fn has_save_progress(&self) -> bool {
@@ -621,5 +690,71 @@ mod tests {
         assert_eq!(win1, "W1");
         // Alpha and Beta were placed on distinct lines in window 0.
         assert!(engine.machine.sys.text.states[0].chars[5].y > engine.machine.sys.text.states[0].chars[0].y);
+    }
+
+    #[test]
+    fn input_polling_loop_yields_frame_without_spinning_and_reacts_immediately_to_click() {
+        use crate::bytecode::{Opcode, asm};
+        use crate::expr::encode::{binary, int, int_a};
+        use crate::expr::op;
+
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-poll-yield-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Gameexe.ini"), "#SCREENSIZE_MOD=0\n").unwrap();
+
+        // @loop (byte offset 0):
+        //   intA[0] = intA[0] + 1
+        //   GetCursorPos(intA[1], intA[2], intA[3], intA[4])
+        //   goto_unless (intA[3] != 0) @loop   // jumps to @loop while intA[3] == 0
+        //   intA[5] = 42
+        let mut code = Vec::new();
+        code.extend(binary(
+            &int_a(0),
+            op::ASSIGN,
+            &binary(&int_a(0), op::ADD, &int(1)),
+        ));
+        code.extend(asm::command(
+            Opcode::new(1, 4, 133, 0),
+            4,
+            &[int_a(1), int_a(2), int_a(3), int_a(4)],
+        ));
+        // 0:1:2 = goto_unless(cond) <target:i32>
+        code.extend(asm::command(
+            Opcode::new(0, 1, 2, 0),
+            0,
+            &[binary(&int_a(3), op::NE, &int(0))],
+        ));
+        code.extend_from_slice(&0i32.to_le_bytes());
+        code.extend(binary(&int_a(5), op::ASSIGN, &int(42)));
+
+        let seen0 = crate::scenario::build(&code, &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let mut engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Idle frame: must yield after at most 2 iterations instead of spinning 200,000 steps.
+        engine.tick(16);
+        assert!(engine.machine.yield_frame);
+        let iters = engine.machine.memory.local.ints[0][0];
+        assert!(
+            iters <= 3,
+            "polling loop spun {iters} iterations in one frame"
+        );
+        assert_eq!(engine.machine.memory.local.ints[0][5], 0);
+
+        // Click arrives: loop exits on the very same frame with zero extra frame latency.
+        engine.input(InputEvent::Press(Button::Left));
+        engine.tick(16);
+        assert_eq!(engine.machine.memory.local.ints[0][5], 42);
     }
 }

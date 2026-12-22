@@ -79,6 +79,11 @@ pub trait FramebufferGame {
     fn step(&mut self, dt_ms: u32) -> bool;
     /// The current RGBA8 frame, `size().0 * size().1 * 4` bytes.
     fn frame(&self) -> &[u8];
+    /// Optional monotonic generation incremented when the framebuffer contents
+    /// are newly composed, allowing hosts to skip redundant canvas uploads.
+    fn frame_generation(&self) -> Option<u64> {
+        None
+    }
     fn pointer_move(&mut self, x: i32, y: i32);
     fn pointer_button(&mut self, button: PointerButton, pressed: bool);
     fn wheel(&mut self, up: bool);

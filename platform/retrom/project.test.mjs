@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {projectView} from "./project.mjs";
+import {projectView, resolveOverlayFont} from "./project.mjs";
 import {SiglusSaveStore} from "../wasm/siglus_save_store.js";
 
 test("metadata-only CHS mount routes selected ranges to original indexed paths", async () => {
@@ -80,4 +80,67 @@ test("save store supports custom format and baseSaveDirs for RealLive and AVG32"
   assert.equal(rlSnap.format, "reallive-save-files");
   assert.deepEqual(rlSnap.files.map(f => f.path), ["savedata_rs/save000.sav"]);
   await rl.close();
+});
+
+test("projectView isolates .retrom when overlayRoots is empty and shadows base files when active", async () => {
+  const files = [
+    {path: "GAMEEXE.INI", sizeBytes: 100},
+    {path: "TXT/SEEN.TXT", sizeBytes: 500},
+    {path: "g00/DCTO001.g00", sizeBytes: 1000},
+    {path: ".retrom/patches/reallive_cn.exe/GAMEEXE.gbk", sizeBytes: 120},
+    {path: ".retrom/patches/reallive_cn.exe/TXT/SEEN0500.TXT", sizeBytes: 250},
+    {path: ".retrom/patches/reallive_cn.exe/g00/DCTO001.g00", sizeBytes: 2000},
+    {path: ".retrom/patches/reallive_cn.exe/patch.ttf", sizeBytes: 4096},
+    {path: ".retrom/patches/extra/g00/DCTO001.g00", sizeBytes: 3000},
+  ];
+  const calls = [];
+  const reader = async (...args) => {
+    calls.push(args);
+    return new Uint8Array(args[2]);
+  };
+
+  // 1. Empty overlayRoots: zero .retrom visibility.
+  const base = projectView(files, "original", reader, []);
+  assert.equal(base.exists("GAMEEXE.gbk"), false);
+  assert.equal(base.exists("TXT/SEEN0500.TXT"), false);
+  assert.equal(base.exists(".retrom/patches/reallive_cn.exe/GAMEEXE.gbk"), false);
+  assert.equal(base.list("").includes(".retrom"), false);
+  assert.equal(base.size("g00/DCTO001.g00"), 1000);
+  assert.equal(base.count(), 3);
+
+  // 2. Single overlay active: overlay entries shadow base paths case-insensitively.
+  const patched = projectView(files, "original", reader, [".retrom/patches/reallive_cn.exe"]);
+  assert.equal(patched.exists("GAMEEXE.gbk"), true);
+  assert.equal(patched.exists("TXT/SEEN0500.TXT"), true);
+  assert.equal(patched.size("g00/DCTO001.g00"), 2000);
+  assert.equal(patched.list("").includes(".retrom"), false);
+  await patched.readRange("g00/dcto001.g00", 0, 16);
+  assert.deepEqual(calls.splice(0), [[".retrom/patches/reallive_cn.exe/g00/DCTO001.g00", 0, 16]]);
+
+  // 3. Multi-overlay order: later root overrides earlier root.
+  const stacked = projectView(files, "original", reader, [
+    ".retrom/patches/reallive_cn.exe",
+    ".retrom/patches/extra",
+  ]);
+  assert.equal(stacked.size("g00/DCTO001.g00"), 3000);
+  await stacked.readRange("g00/dcto001.g00", 0, 8);
+  assert.deepEqual(calls.splice(0), [[".retrom/patches/extra/g00/DCTO001.g00", 0, 8]]);
+
+  // 4. resolveOverlayFont validation.
+  assert.deepEqual(
+    resolveOverlayFont(files, [".retrom/patches/reallive_cn.exe"], ".retrom/patches/reallive_cn.exe/PATCH.TTF"),
+    {path: ".retrom/patches/reallive_cn.exe/patch.ttf", sizeBytes: 4096},
+  );
+  assert.throws(
+    () => resolveOverlayFont(files, [], ".retrom/patches/reallive_cn.exe/patch.ttf"),
+    /SIGLUS_OVERLAY_FONT_OUTSIDE_OVERLAY/,
+  );
+  assert.throws(
+    () => resolveOverlayFont(files, [".retrom/patches/reallive_cn.exe"], "GAMEEXE.INI"),
+    /SIGLUS_OVERLAY_FONT_OUTSIDE_OVERLAY/,
+  );
+  assert.throws(
+    () => resolveOverlayFont(files, [".retrom/patches/reallive_cn.exe"], ".retrom/patches/reallive_cn.exe/missing.ttf"),
+    /SIGLUS_OVERLAY_FONT_MISSING/,
+  );
 });

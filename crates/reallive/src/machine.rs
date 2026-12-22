@@ -105,6 +105,10 @@ pub struct Machine {
     pub mark_savepoints: bool,
     /// Set by opcodes that must end the current frame (e.g. `refresh`).
     pub yield_frame: bool,
+    /// Frame-invariant poll sites `(scene, ip, tag)` already observed during
+    /// the current [`Self::run`] call; repeating the exact same poll yields
+    /// the frame instead of spinning through the entire instruction budget.
+    frame_polls: Vec<(i32, usize, i32)>,
     /// Stop on the first runtime error instead of skipping the instruction.
     pub halt_on_error: bool,
     /// `SetInterrupt(scenario, entrypoint)`: called once per frame.
@@ -164,6 +168,7 @@ impl Machine {
             savepoint_stack: Vec::new(),
             mark_savepoints: true,
             yield_frame: false,
+            frame_polls: Vec::new(),
             halt_on_error: false,
             interrupt: None,
             in_interrupt: false,
@@ -474,10 +479,34 @@ impl Machine {
 
     // ---- execution ------------------------------------------------------
 
+    /// Records a frame-invariant poll (mouse/key/timer/button state) at the
+    /// current bytecode location. Repeating the exact same `(scene, ip, tag)`
+    /// within a single frame means the script is busy-waiting for the next
+    /// frame's clock or input update, so we yield immediately instead of
+    /// burning the entire `INSTRUCTION_BUDGET`.
+    pub fn note_frame_poll(&mut self, tag: i32) {
+        let Some(frame) = self.stack.last() else {
+            return;
+        };
+        let key = (frame.scenario.number, frame.ip, tag);
+        if self.frame_polls.contains(&key) {
+            self.yield_frame = true;
+        } else if self.frame_polls.len() < 64 {
+            self.frame_polls.push(key);
+        }
+    }
+
+    /// Clears recorded polls after mutating polled state (e.g. `FlushClick`,
+    /// `ResetTimer`).
+    pub fn clear_frame_polls(&mut self) {
+        self.frame_polls.clear();
+    }
+
     /// Runs until a long operation needs another frame, the machine halts,
     /// or the instruction budget is spent.
     pub fn run(&mut self) {
         self.yield_frame = false;
+        self.frame_polls.clear();
         for _ in 0..INSTRUCTION_BUDGET {
             if self.halted || self.yield_frame {
                 return;

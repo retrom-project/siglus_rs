@@ -95,6 +95,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .polled_buttons
                 .as_ref()
                 .map_or(-1, |p| p.hovered());
+            machine.note_frame_poll(0x2000 | i32::from(command.op.opcode));
         }
         // select_btnobjnow_push (_left, _right) / _decide (_left, _right)
         31 | 33 | 35 => {
@@ -104,6 +105,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .polled_buttons
                 .as_ref()
                 .map_or(-1, |p| p.pushed(right));
+            machine.note_frame_poll(0x2000 | i32::from(command.op.opcode));
         }
         32 | 34 | 36 => {
             let right = [None, Some(false), Some(true)][usize::from((command.op.opcode - 32) / 2)];
@@ -112,6 +114,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .polled_buttons
                 .as_mut()
                 .map_or(-2, |p| p.take_decided(right));
+            machine.note_frame_poll(0x2000 | i32::from(command.op.opcode));
         }
         _ => return machine.unimplemented(command),
     }

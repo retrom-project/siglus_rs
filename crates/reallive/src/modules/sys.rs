@@ -447,6 +447,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .sys
                 .timers
                 .set(usize::from(op.opcode == 120), counter, now, 0);
+            machine.clear_frame_polls();
         }
         // time / timeC / timeEx / timeExC (and the undocumented *C2)
         111..=113 | 121..=123 => {
@@ -474,6 +475,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .sys
                 .timers
                 .read(usize::from(op.opcode == 124), counter, now);
+            machine.note_frame_poll((i32::from(op.opcode) << 16) | (counter & 0xffff));
         }
         // CmpTimer / CmpExTimer
         115 | 125 => {
@@ -484,6 +486,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .timers
                 .read(usize::from(op.opcode == 125), counter, now);
             machine.store = i32::from(value > time);
+            machine.note_frame_poll((i32::from(op.opcode) << 16) | (counter & 0xffff));
         }
         // SetTimer / SetExTimer
         116 | 126 => {
@@ -493,6 +496,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .sys
                 .timers
                 .set(usize::from(op.opcode == 126), counter, now, time);
+            machine.clear_frame_polls();
         }
         // KEYWAIT: until a click or key.
         106 => {
@@ -529,9 +533,14 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 })
                 .collect();
             write_consecutive(machine, target, &values)?;
+            let first = codes.first().copied().unwrap_or(0);
+            machine.note_frame_poll((i32::from(op.opcode) << 16) | (first & 0xffff));
         }
         // FlushClick
-        130 => machine.sys.input.flush_clicks(),
+        130 => {
+            machine.sys.input.flush_clicks();
+            machine.clear_frame_polls();
+        }
         // GetClick(x, y) / WaitClick(time, x, y)
         131 => {
             let x = machine.int_target_param(command, 0)?;
@@ -560,6 +569,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 values.extend(buttons);
             }
             write_targets(machine, command, 0, &values)?;
+            machine.note_frame_poll(i32::from(op.opcode));
         }
         // SET_WAIP_WINDOWCLOSE_ON / _OFF, SET_GRPCOM_WINDOWCLOSE_ON / _OFF
         210 => machine.sys.wipe_closes_windows = true,
@@ -735,6 +745,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         420 => {
             let values = window_attr_values(machine.sys.settings.window_attr);
             write_targets(machine, command, 0, &values)?;
+            machine.note_frame_poll(i32::from(op.opcode));
         }
         421 => {
             let values = machine.int_params_from(command, 0)?;

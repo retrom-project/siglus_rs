@@ -52,6 +52,10 @@ fn i32_at(data: &[u8], offset: usize) -> Result<i32> {
 }
 
 impl Header {
+    pub fn code_len(&self) -> usize {
+        self.code_len
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < HEADER_SIZE {
             bail!("reallive: not a RealLive scenario ({} bytes)", data.len());
@@ -146,7 +150,13 @@ impl Scenario {
                 ),
             }
         }
-        let nls = header.rldev_encoding.unwrap_or(nls);
+        // Do not let RLdev's default encoding code `0` (`Sjis`) downgrade an
+        // explicit or Gameexe.gbk/SEEN.CHS-selected non-SJIS encoding (e.g., GBK
+        // fan translations compiled with default RLdev flags).
+        let nls = match header.rldev_encoding {
+            Some(enc) if enc != Nls::Sjis => enc,
+            _ => nls,
+        };
         let script = Script::parse(&code, &header.kidoku_table, nls)
             .map_err(|error| error.context(format!("in SEEN{number:04}")))?;
         Ok(Self {

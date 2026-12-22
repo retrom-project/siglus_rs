@@ -46,6 +46,18 @@ pub struct Archive {
 impl Archive {
     /// Opens `SEEN.TXT` (it may be missing when only loose files exist).
     pub fn open(path: &Path, regname: &str, nls: Nls) -> Result<Self> {
+        Self::open_with_loose_dirs(path, &[], regname, nls)
+    }
+
+    /// Opens `SEEN.TXT` and overlays loose `SEENnnnn.TXT` (or `.CHS`) files
+    /// from both `path.parent()` and any additional configured `#FOLDNAME.TXT`
+    /// directories (later directories override earlier ones and packed entries).
+    pub fn open_with_loose_dirs(
+        path: &Path,
+        extra_loose_dirs: &[PathBuf],
+        regname: &str,
+        nls: Nls,
+    ) -> Result<Self> {
         let mut entries = BTreeMap::new();
         if game_fs::is_file(path) {
             let file_len = game_fs::file_len(path)
@@ -69,17 +81,26 @@ impl Archive {
                 }
             }
         }
+        let loose_ext = if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"))
+        {
+            ".CHS"
+        } else {
+            ".TXT"
+        };
+        let mut scan_dirs: Vec<PathBuf> = Vec::new();
         if let Some(directory) = path.parent() {
-            let loose_ext = if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("chs"))
-            {
-                ".CHS"
-            } else {
-                ".TXT"
-            };
-            if let Ok(listing) = game_fs::read_dir(directory) {
+            scan_dirs.push(directory.to_path_buf());
+        }
+        for dir in extra_loose_dirs {
+            if !scan_dirs.iter().any(|existing| existing == dir) {
+                scan_dirs.push(dir.clone());
+            }
+        }
+        for directory in scan_dirs {
+            if let Ok(listing) = game_fs::read_dir(&directory) {
                 for entry in listing.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
                     if name.len() == 12
@@ -143,8 +164,42 @@ impl Archive {
             self.key_source = KeySource::Known;
             return;
         }
-        // Try deriving from the first 16 scenarios first to keep on-demand
-        // startup reads bounded; fall back to the full archive only if needed.
+        // Prefer larger scenarios first so short stub scenarios do not starve
+        // the initial bounded sample, and validate the derived key by parsing
+        // sampled scenarios before accepting it.
+        let mut all_numbers: Vec<i32> = self.entries.keys().copied().collect();
+        all_numbers.sort_by_key(|&number| {
+            let approx_len = match self.entries.get(&number) {
+                Some(Source::Packed { length, .. }) => *length,
+                Some(Source::Loose(path)) => game_fs::file_len(path).unwrap_or(0) as usize,
+                None => 0,
+            };
+            std::cmp::Reverse(approx_len)
+        });
+
+        let validate = |key: &Xor2Key, numbers: &[i32]| -> bool {
+            let mut checked = 0usize;
+            for &number in numbers {
+                if checked >= 4 {
+                    break;
+                }
+                let Ok(data) = self.raw(number) else {
+                    continue;
+                };
+                let Ok(header) = Header::parse(&data) else {
+                    continue;
+                };
+                if !header.uses_xor2 || header.code_len() < 513 {
+                    continue;
+                }
+                if Scenario::parse(number, &data, Some(key), self.nls).is_err() {
+                    return false;
+                }
+                checked += 1;
+            }
+            checked > 0
+        };
+
         let derive_from = |numbers: &[i32]| -> Option<Xor2Key> {
             let codes: Vec<Vec<u8>> = numbers
                 .iter()
@@ -155,15 +210,16 @@ impl Archive {
                 .collect();
             compression::derive_xor2_key(&codes)
         };
-        let all_numbers: Vec<i32> = self.entries.keys().copied().collect();
+
         let initial_count = all_numbers.len().min(16);
-        let derived = derive_from(&all_numbers[..initial_count]).or_else(|| {
-            if all_numbers.len() > initial_count {
-                derive_from(&all_numbers)
-            } else {
-                None
-            }
-        });
+        let initial_key = derive_from(&all_numbers[..initial_count]);
+        let derived = match initial_key {
+            Some(key) if validate(&key, &all_numbers[..initial_count]) => Some(key),
+            fallback if all_numbers.len() > initial_count => derive_from(&all_numbers)
+                .filter(|key| validate(key, &all_numbers))
+                .or(fallback),
+            fallback => fallback,
+        };
         match derived {
             Some(key) => {
                 self.xor2 = Some(key);
@@ -306,5 +362,26 @@ mod tests {
             derived.apply(&mut b);
             assert!(a == b, "derived key decodes differently");
         }
+    }
+
+    #[test]
+    fn loose_files_in_extra_foldname_dir_override_root_archive() {
+        let dir = std::env::temp_dir().join(format!("reallive-loose-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("TXT")).unwrap();
+        let packed_scene = crate::scenario::build(&[0x00], &[], &[]);
+        let loose_scene = crate::scenario::build(&[0x00, 0x00], &[], &[]);
+        let seen_path = dir.join("SEEN.TXT");
+        std::fs::write(&seen_path, build(&[(500, packed_scene.clone())])).unwrap();
+        std::fs::write(dir.join("TXT/SEEN0500.TXT"), &loose_scene).unwrap();
+
+        let without_extra = Archive::open(&seen_path, "", Nls::Sjis).unwrap();
+        assert_eq!(without_extra.raw(500).unwrap(), packed_scene);
+
+        let with_extra =
+            Archive::open_with_loose_dirs(&seen_path, &[dir.join("TXT")], "", Nls::Gbk).unwrap();
+        assert_eq!(with_extra.raw(500).unwrap(), loose_scene);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

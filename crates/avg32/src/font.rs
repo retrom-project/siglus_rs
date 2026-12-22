@@ -81,15 +81,15 @@ impl TrueTypeFont {
 
     /// A Japanese system font, preferring host-supplied fonts and `AVG32_FONT`.
     pub fn load_system() -> Option<Self> {
-        if let Some(font) = game_fs::static_host_fonts()
-            .into_iter()
-            .find_map(Self::from_static_slice)
-        {
-            return Some(font);
-        }
         if let Some(font) = game_fs::host_fonts()
             .into_iter()
             .find_map(|bytes| Self::from_bytes(bytes.as_ref().clone()))
+        {
+            return Some(font);
+        }
+        if let Some(font) = game_fs::static_host_fonts()
+            .into_iter()
+            .find_map(Self::from_static_slice)
         {
             return Some(font);
         }

@@ -5,9 +5,13 @@
 //! syllable, ...) is drawn from the first fallback that has it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, ScaleFont, point};
+
+const MAX_BUNDLED_FONT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BUNDLED_FONTS: usize = 4;
 
 /// One glyph as an 8-bit coverage map relative to the pen position on the
 /// baseline.
@@ -112,6 +116,45 @@ fn load_faces(bytes: Vec<u8>) -> Vec<FontArc> {
         .collect()
 }
 
+fn is_font_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")
+}
+
+fn discover_bundled_font_paths(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(entries) = game_fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if entry.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("fonts")
+            {
+                dirs.push(entry.path());
+                break;
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = game_fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut dir_fonts: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| {
+                entry.is_file() && is_font_file_name(&entry.file_name().to_string_lossy())
+            })
+            .map(|entry| entry.path())
+            .collect();
+        dir_fonts.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+        paths.extend(dir_fonts);
+    }
+    paths.truncate(MAX_BUNDLED_FONTS);
+    paths
+}
+
 impl FontSet {
     pub fn empty() -> Self {
         Self {
@@ -127,16 +170,54 @@ impl FontSet {
         }
     }
 
-    /// `REALLIVE_FONT` (a path, or several separated by the platform path
-    /// separator) followed by the system CJK fonts.
-    pub fn load_system() -> Self {
+    /// Loads explicit host/overlay fonts first, then any bundled `.ttf`/`.otf`/`.ttc`
+    /// fonts in the game root (or `fonts/`), followed by embedded static and system
+    /// CJK fallback fonts.
+    pub fn load_for_game(root: &Path) -> Self {
         let mut faces = Vec::new();
-        for bytes in game_fs::static_host_fonts() {
-            faces.extend(load_faces_static(bytes));
-        }
         for bytes in game_fs::host_fonts() {
             faces.extend(load_faces(bytes.as_ref().clone()));
         }
+        if !root.as_os_str().is_empty() {
+            for path in discover_bundled_font_paths(root) {
+                let Ok(len) = game_fs::file_len(&path) else {
+                    continue;
+                };
+                if len == 0 || len > MAX_BUNDLED_FONT_BYTES {
+                    continue;
+                }
+                if let Ok(bytes) = game_fs::read(&path) {
+                    faces.extend(load_faces(bytes));
+                }
+            }
+        }
+        for bytes in game_fs::static_host_fonts() {
+            faces.extend(load_faces_static(bytes));
+        }
+        Self::append_native_fallbacks(&mut faces);
+        Self {
+            faces,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Explicit host fonts followed by embedded static and system CJK fonts.
+    pub fn load_system() -> Self {
+        let mut faces = Vec::new();
+        for bytes in game_fs::host_fonts() {
+            faces.extend(load_faces(bytes.as_ref().clone()));
+        }
+        for bytes in game_fs::static_host_fonts() {
+            faces.extend(load_faces_static(bytes));
+        }
+        Self::append_native_fallbacks(&mut faces);
+        Self {
+            faces,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn append_native_fallbacks(faces: &mut Vec<FontArc>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(paths) = std::env::var_os("REALLIVE_FONT") {
@@ -155,10 +236,8 @@ impl FontSet {
                 }
             }
         }
-        Self {
-            faces,
-            cache: HashMap::new(),
-        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = faces;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -244,5 +323,28 @@ impl FontSet {
             }
             None => pixels as f32 * 0.88,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_bundled_fonts_in_root_and_fonts_subdir_deterministically() {
+        let dir = std::env::temp_dir().join(format!("reallive-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Fonts")).unwrap();
+        std::fs::write(dir.join("MSGothic_WenQuanYi_cnjp_1.ttf"), b"fake-ttf").unwrap();
+        std::fs::write(dir.join("Gameexe.ini"), b"#CAPTION=\"x\"").unwrap();
+        std::fs::write(dir.join("Fonts/fallback.otf"), b"fake-otf").unwrap();
+
+        let found = discover_bundled_font_paths(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, vec!["MSGothic_WenQuanYi_cnjp_1.ttf", "fallback.otf"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

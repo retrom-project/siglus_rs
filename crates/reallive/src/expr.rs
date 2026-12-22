@@ -390,10 +390,6 @@ impl<'a> Parser<'a> {
             || self.rest().starts_with(b"###PRINT(")
     }
 
-    fn is_unescaped_quote(&self, start: usize, at: usize) -> bool {
-        self.data.get(at) == Some(&b'"') && (at == start || self.data[at - 1] != b'\\')
-    }
-
     /// Length of the string token at the cursor.
     pub fn string_len(&self) -> Result<usize> {
         let start = self.pos;
@@ -405,12 +401,20 @@ impl<'a> Parser<'a> {
             }
             let c = self.data[end];
             if quoted {
-                if self.is_unescaped_quote(start, end) {
+                if c == b'\\' && self.data.get(end + 1) == Some(&b'"') {
+                    end += 2;
+                    continue;
+                }
+                if c == b'"' {
                     end += 1;
                     break;
                 }
             } else {
-                quoted = self.is_unescaped_quote(start, end);
+                if c == b'"' {
+                    quoted = true;
+                    end += 1;
+                    continue;
+                }
                 if self.data[end..].starts_with(b"###PRINT(") {
                     let mut inner = Parser {
                         data: self.data,
@@ -670,6 +674,14 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn gbk_trail_backslash_does_not_escape_closing_quote() {
+        // GBK two-byte char `0x89 0x5c` ends in ASCII `\` (0x5c), followed by closing `"`.
+        let raw = b"\"\x89\\\"after";
+        let parser = Parser::new(raw, Nls::Gbk);
+        assert_eq!(parser.string_len().unwrap(), 4);
     }
 
     #[test]

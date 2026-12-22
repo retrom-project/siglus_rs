@@ -15,7 +15,7 @@
 //! new picture appears there. The others move pictures around (scrolls,
 //! slides, zooms, ripples).
 
-use crate::surface::{Rect, Surface};
+use crate::surface::{Rect, Surface, div255_round};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Transition {
@@ -70,10 +70,43 @@ fn noise(seed: i64) -> f64 {
 
 const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
+#[inline]
+fn lerp_pixel_u8(a: [u8; 4], b: [u8; 4], alpha: u32) -> [u8; 4] {
+    let inv = 255 - alpha;
+    [
+        div255_round(u32::from(a[0]) * inv + u32::from(b[0]) * alpha),
+        div255_round(u32::from(a[1]) * inv + u32::from(b[1]) * alpha),
+        div255_round(u32::from(a[2]) * inv + u32::from(b[2]) * alpha),
+        255,
+    ]
+}
+
+#[inline]
+fn blend_slice(before: &[u8], after: &[u8], out: &mut [u8], alpha: u32) {
+    if alpha == 0 {
+        out.copy_from_slice(before);
+        return;
+    }
+    if alpha >= 255 {
+        out.copy_from_slice(after);
+        return;
+    }
+    let inv = 255 - alpha;
+    for ((b, a), o) in before
+        .chunks_exact(4)
+        .zip(after.chunks_exact(4))
+        .zip(out.chunks_exact_mut(4))
+    {
+        o[0] = div255_round(u32::from(b[0]) * inv + u32::from(a[0]) * alpha);
+        o[1] = div255_round(u32::from(b[1]) * inv + u32::from(a[1]) * alpha);
+        o[2] = div255_round(u32::from(b[2]) * inv + u32::from(a[2]) * alpha);
+        o[3] = 255;
+    }
+}
+
 fn lerp_pixel(a: [u8; 4], b: [u8; 4], t: f64) -> [u8; 4] {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
-    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), 255]
+    let alpha = (t.clamp(0.0, 1.0) * 255.0).round() as u32;
+    lerp_pixel_u8(a, b, alpha)
 }
 
 /// Where a pixel of a geometric style comes from.
@@ -97,49 +130,268 @@ fn sample(surface: &Surface, (x, y): (f64, f64)) -> [u8; 4] {
     surface.pixel(xi, yi)
 }
 
-/// Renders the transition at progress `t` (0..=1).
-pub fn render(tr: &Transition, t: f64, before: &Surface, after: &Surface) -> Surface {
+/// Renders the transition at progress `t` (0..=1), writing into `out` to
+/// reuse its pixel buffer across frames.
+pub fn render_into(
+    tr: &Transition,
+    t: f64,
+    before: &Surface,
+    after: &Surface,
+    out: &mut Surface,
+) {
     let t = t.clamp(0.0, 1.0);
     let (w, h) = (after.width, after.height);
-    let mut out = Surface::new(w, h);
-    if t >= 1.0 {
-        out.rgba.clone_from(&after.rgba);
-        return out;
+    let len = (w.max(0) * h.max(0) * 4) as usize;
+    out.width = w;
+    out.height = h;
+    if out.rgba.len() != len {
+        out.rgba.resize(len, 255);
+    }
+    if len == 0 {
+        return;
+    }
+    if t >= 1.0 || tr.style == 1 {
+        out.rgba.copy_from_slice(&after.rgba);
+        return;
+    }
+    let same_dims = before.width == w && before.height == h && before.rgba.len() == len;
+    if tr.style == 2 && same_dims {
+        out.rgba.copy_from_slice(&before.rgba);
+        return;
+    }
+    // Fast path for full-screen crossfades (the most common #SEL styles).
+    if matches!(tr.style, 0 | 50 | 54) && same_dims {
+        let alpha = (t * 255.0).round().clamp(0.0, 255.0) as u32;
+        blend_slice(&before.rgba, &after.rgba, &mut out.rgba, alpha);
+        return;
     }
     let soft = if tr.interpolation > 0 {
         (2f64.powi(tr.interpolation.min(8)) * 2.5).max(1.0)
     } else {
         1.0
     };
+    // Fast path for axis-aligned linear wipes.
+    if matches!(tr.style, 10 | 280..=285 | 290..=295) && same_dims {
+        let row_bytes = (w as usize) * 4;
+        let dir = tr.direction % 4;
+        if dir == 0 || dir == 1 {
+            let hf = f64::from(h);
+            for y in 0..h {
+                let p = if dir == 0 {
+                    f64::from(y)
+                } else {
+                    hf - f64::from(y) - 1.0
+                };
+                let (at, edge) = sweep(p, hf, soft);
+                let alpha = (((t - at) / edge + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32;
+                let start = (y as usize) * row_bytes;
+                let end = start + row_bytes;
+                blend_slice(
+                    &before.rgba[start..end],
+                    &after.rgba[start..end],
+                    &mut out.rgba[start..end],
+                    alpha,
+                );
+            }
+            return;
+        } else {
+            let wf = f64::from(w);
+            let mut alphas = Vec::with_capacity(w as usize);
+            for x in 0..w {
+                let p = if dir == 2 {
+                    f64::from(x)
+                } else {
+                    wf - f64::from(x) - 1.0
+                };
+                let (at, edge) = sweep(p, wf, soft);
+                let alpha = (((t - at) / edge + 0.5).clamp(0.0, 1.0) * 255.0).round() as u16;
+                alphas.push(alpha);
+            }
+            // Partition the row into contiguous pure-before, soft-edge, pure-after spans.
+            let mut runs: Vec<(usize, usize, Option<u32>)> = Vec::new();
+            let mut x = 0usize;
+            while x < alphas.len() {
+                let a = alphas[x];
+                if a == 0 || a >= 255 {
+                    let start = x;
+                    while x < alphas.len() && alphas[x] == a {
+                        x += 1;
+                    }
+                    runs.push((start * 4, x * 4, Some(u32::from(a))));
+                } else {
+                    let start = x;
+                    while x < alphas.len() && alphas[x] > 0 && alphas[x] < 255 {
+                        x += 1;
+                    }
+                    runs.push((start * 4, x * 4, None));
+                }
+            }
+            for y in 0..h as usize {
+                let row = y * row_bytes;
+                for &(s_off, e_off, solid) in &runs {
+                    let b_slice = &before.rgba[row + s_off..row + e_off];
+                    let a_slice = &after.rgba[row + s_off..row + e_off];
+                    let o_slice = &mut out.rgba[row + s_off..row + e_off];
+                    match solid {
+                        Some(0) => o_slice.copy_from_slice(b_slice),
+                        Some(_) => o_slice.copy_from_slice(a_slice),
+                        None => {
+                            let start_x = s_off / 4;
+                            for (dx, ((b, a), o)) in b_slice
+                                .chunks_exact(4)
+                                .zip(a_slice.chunks_exact(4))
+                                .zip(o_slice.chunks_exact_mut(4))
+                                .enumerate()
+                            {
+                                let alpha = u32::from(alphas[start_x + dx]);
+                                let inv = 255 - alpha;
+                                o[0] = div255_round(u32::from(b[0]) * inv + u32::from(a[0]) * alpha);
+                                o[1] = div255_round(u32::from(b[1]) * inv + u32::from(a[1]) * alpha);
+                                o[2] = div255_round(u32::from(b[2]) * inv + u32::from(a[2]) * alpha);
+                                o[3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+    // Fast path for linear diagonal mask wipes (900..=903).
+    if matches!(tr.style, 900..=903) && same_dims {
+        let row_bytes = (w as usize) * 4;
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        let s = (soft / 4.0).max(1e-6);
+        let span = 100.0 + s;
+        let inv_s = 1.0 / s;
+        let rev = tr.style % 2 == 1;
+        let step_x = if rev {
+            50.0 / (wf * s)
+        } else {
+            -50.0 / (wf * s)
+        };
+        let t_span = t * span;
+        for y in 0..h {
+            let row = (y as usize) * row_bytes;
+            let row_base = if rev {
+                (t_span - 100.0 + 50.0 * f64::from(y) / hf) * inv_s
+            } else {
+                (t_span - 50.0 * f64::from(y) / hf) * inv_s
+            };
+            let a_left = row_base;
+            let a_right = row_base + f64::from(w - 1) * step_x;
+            if a_left <= 0.0 && a_right <= 0.0 {
+                out.rgba[row..row + row_bytes].copy_from_slice(&before.rgba[row..row + row_bytes]);
+                continue;
+            }
+            if a_left >= 1.0 && a_right >= 1.0 {
+                out.rgba[row..row + row_bytes].copy_from_slice(&after.rgba[row..row + row_bytes]);
+                continue;
+            }
+            // Find the soft-edge x range where alpha_f is strictly inside (0, 1).
+            let (mut x_start, mut x_end) = if !rev {
+                // Decreasing in x: [0..x_start) is >= 1.0 (after), [x_end..w) is <= 0.0 (before).
+                let x1 = ((1.0 - row_base) / step_x).ceil() as i32;
+                let x0 = (-row_base / step_x).floor() as i32 + 1;
+                (x1.clamp(0, w), x0.clamp(0, w))
+            } else {
+                // Increasing in x: [0..x_start) is <= 0.0 (before), [x_end..w) is >= 1.0 (after).
+                let x0 = (-row_base / step_x).ceil() as i32;
+                let x1 = ((1.0 - row_base) / step_x).floor() as i32 + 1;
+                (x0.clamp(0, w), x1.clamp(0, w))
+            };
+            if x_start > x_end {
+                std::mem::swap(&mut x_start, &mut x_end);
+            }
+            let xs = (x_start as usize) * 4;
+            let xe = (x_end as usize) * 4;
+            if xs > 0 {
+                let src = if !rev { &after.rgba } else { &before.rgba };
+                out.rgba[row..row + xs].copy_from_slice(&src[row..row + xs]);
+            }
+            if xe < row_bytes {
+                let src = if !rev { &before.rgba } else { &after.rgba };
+                out.rgba[row + xe..row + row_bytes].copy_from_slice(&src[row + xe..row + row_bytes]);
+            }
+            if xs < xe {
+                let mut af = row_base + f64::from(x_start) * step_x;
+                let b_slice = &before.rgba[row + xs..row + xe];
+                let a_slice = &after.rgba[row + xs..row + xe];
+                let o_slice = &mut out.rgba[row + xs..row + xe];
+                for ((b, a), o) in b_slice
+                    .chunks_exact(4)
+                    .zip(a_slice.chunks_exact(4))
+                    .zip(o_slice.chunks_exact_mut(4))
+                {
+                    let alpha = (af.clamp(0.0, 1.0) * 255.0).round() as u32;
+                    af += step_x;
+                    if alpha == 0 {
+                        o.copy_from_slice(b);
+                    } else if alpha >= 255 {
+                        o.copy_from_slice(a);
+                    } else {
+                        let inv = 255 - alpha;
+                        o[0] = div255_round(u32::from(b[0]) * inv + u32::from(a[0]) * alpha);
+                        o[1] = div255_round(u32::from(b[1]) * inv + u32::from(a[1]) * alpha);
+                        o[2] = div255_round(u32::from(b[2]) * inv + u32::from(a[2]) * alpha);
+                        o[3] = 255;
+                    }
+                }
+            }
+        }
+        return;
+    }
     // Reveal styles return the pixel's reveal time and the length (in
     // progress units) of its soft edge.
     let reveal = reveal_function(tr, w, h, soft);
     if let Some(reveal) = reveal {
+        let row_bytes = (w as usize) * 4;
         for y in 0..h {
+            let row = (y as usize) * row_bytes;
             for x in 0..w {
                 let (at, edge) = reveal(x, y);
                 let alpha = if edge <= 0.0 {
-                    if t >= at { 1.0 } else { 0.0 }
+                    if t >= at { 255 } else { 0 }
                 } else {
-                    ((t - at) / edge + 0.5).clamp(0.0, 1.0)
+                    (((t - at) / edge + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32
                 };
-                let pixel = if alpha <= 0.0 {
+                let i = row + (x as usize) * 4;
+                let b = if same_dims {
+                    [
+                        before.rgba[i],
+                        before.rgba[i + 1],
+                        before.rgba[i + 2],
+                        before.rgba[i + 3],
+                    ]
+                } else {
                     before.pixel(x, y)
-                } else if alpha >= 1.0 {
-                    after.pixel(x, y)
-                } else {
-                    lerp_pixel(before.pixel(x, y), after.pixel(x, y), alpha)
                 };
-                let i = ((y * w + x) * 4) as usize;
+                let a = [
+                    after.rgba[i],
+                    after.rgba[i + 1],
+                    after.rgba[i + 2],
+                    after.rgba[i + 3],
+                ];
+                let pixel = if alpha == 0 {
+                    b
+                } else if alpha >= 255 {
+                    a
+                } else {
+                    lerp_pixel_u8(b, a, alpha)
+                };
                 out.rgba[i..i + 4].copy_from_slice(&pixel);
             }
         }
-        return out;
+        return;
     }
     let geometric = geometric_function(tr, w, h, t);
+    let row_bytes = (w as usize) * 4;
     for y in 0..h {
+        let fy = f64::from(y) + 0.5;
+        let row = (y as usize) * row_bytes;
         for x in 0..w {
-            let pixel = match geometric(f64::from(x) + 0.5, f64::from(y) + 0.5) {
+            let pixel = match geometric(f64::from(x) + 0.5, fy) {
                 Sample::Before(sx, sy) => sample(before, (sx, sy)),
                 Sample::After(sx, sy) => sample(after, (sx, sy)),
                 Sample::Blend {
@@ -149,10 +401,16 @@ pub fn render(tr: &Transition, t: f64, before: &Surface, after: &Surface) -> Sur
                 } => lerp_pixel(sample(before, from), sample(after, to), amount),
                 Sample::Solid(colour) => colour,
             };
-            let i = ((y * w + x) * 4) as usize;
+            let i = row + (x as usize) * 4;
             out.rgba[i..i + 4].copy_from_slice(&pixel);
         }
     }
+}
+
+/// Renders the transition at progress `t` (0..=1).
+pub fn render(tr: &Transition, t: f64, before: &Surface, after: &Surface) -> Surface {
+    let mut out = Surface::new(0, 0);
+    render_into(tr, t, before, after, &mut out);
     out
 }
 
@@ -904,5 +1162,47 @@ mod tests {
         };
         assert!(revealed(0.25) < revealed(0.5));
         assert!(revealed(0.5) < revealed(0.75));
+    }
+
+    #[test]
+    fn render_into_reuses_buffer_for_crossfade_and_wipes() {
+        let (before, after) = pictures();
+        let mut out = Surface::new(64, 48);
+        let initial_ptr = out.rgba.as_ptr();
+
+        // Crossfade midpoint: exact half of [200, 100, 50].
+        let fade = Transition {
+            style: 0,
+            opacity: 255,
+            ..Transition::default()
+        };
+        render_into(&fade, 0.5, &before, &after, &mut out);
+        assert_eq!(out.rgba.as_ptr(), initial_ptr);
+        assert_eq!(out.pixel(10, 10), [100, 50, 25, 255]);
+
+        // Vertical, horizontal, and diagonal mask wipes reuse the same allocation cleanly.
+        for direction in 0..4 {
+            let wipe = Transition {
+                style: 10,
+                direction,
+                interpolation: 2,
+                opacity: 255,
+                ..Transition::default()
+            };
+            render_into(&wipe, 0.5, &before, &after, &mut out);
+            assert_eq!(out.rgba.as_ptr(), initial_ptr);
+            assert_eq!(out.pixel(0, 0)[3], 255);
+        }
+        for style in 900..=903 {
+            let mask_wipe = Transition {
+                style,
+                interpolation: 8,
+                opacity: 255,
+                ..Transition::default()
+            };
+            render_into(&mask_wipe, 0.5, &before, &after, &mut out);
+            assert_eq!(out.rgba.as_ptr(), initial_ptr);
+            assert_eq!(out.pixel(32, 24)[3], 255);
+        }
     }
 }
