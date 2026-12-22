@@ -329,7 +329,8 @@ impl Engine {
 
     pub fn render(&mut self) -> Surface {
         let has_overlay = self.machine.sys.ui.overlay.is_some()
-            || self.machine.sys.text.backlog_view.is_some();
+            || self.machine.sys.text.backlog_view.is_some()
+            || self.machine.sys.movie.is_some();
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
@@ -347,7 +348,8 @@ impl Engine {
     /// skipping redundant full-frame allocations/clones across frames.
     pub fn render_rgba_into(&mut self, rgba: &mut Vec<u8>) {
         let has_overlay = self.machine.sys.ui.overlay.is_some()
-            || self.machine.sys.text.backlog_view.is_some();
+            || self.machine.sys.text.backlog_view.is_some()
+            || self.machine.sys.movie.is_some();
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);

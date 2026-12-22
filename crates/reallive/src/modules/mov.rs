@@ -32,6 +32,21 @@ impl LongOp for MovieWait {
     }
 }
 
+fn parse_movie_dest(values: &[i32]) -> Option<Rect> {
+    if values.len() < 4 {
+        return None;
+    }
+    let [x1, y1, x2, y2] = [values[0], values[1], values[2], values[3]];
+    if [x1, y1, x2, y2].iter().all(|&v| v == 0) || [x1, y1, x2, y2].iter().all(|&v| v < 0) {
+        return None;
+    }
+    if x2 < 0 || y2 < 0 {
+        return None;
+    }
+    let rect = Rect::from_corners(x1, y1, x2, y2);
+    (rect.w > 1 && rect.h > 1).then_some(rect)
+}
+
 pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
     let opcode = command.op.opcode;
     match opcode {
@@ -39,8 +54,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         0..=2 | 20 => {
             let name = machine.str_param(command, 0)?;
             let values = machine.int_params_from(command, 1)?;
-            let dest = (values.len() >= 4 && values[..4].iter().any(|&v| v != 0))
-                .then(|| Rect::from_corners(values[0], values[1], values[2], values[3]));
+            let dest = parse_movie_dest(&values);
             let path = machine
                 .sys
                 .resources
@@ -72,4 +86,25 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         _ => return machine.unimplemented(command),
     }
     Ok(Next::Advance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movie_dest_treats_negative_and_zero_sentinels_as_fullscreen() {
+        assert_eq!(parse_movie_dest(&[]), None);
+        assert_eq!(parse_movie_dest(&[0, 0, 0, 0]), None);
+        assert_eq!(parse_movie_dest(&[-1, -1, -1, -1]), None);
+        assert_eq!(parse_movie_dest(&[100, 100, 100, 100]), None);
+        assert_eq!(
+            parse_movie_dest(&[0, 0, 1279, 719]),
+            Some(Rect::new(0, 0, 1280, 720))
+        );
+        assert_eq!(
+            parse_movie_dest(&[100, 50, 739, 529]),
+            Some(Rect::new(100, 50, 640, 480))
+        );
+    }
 }
