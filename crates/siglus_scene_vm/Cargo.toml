@@ -17,6 +17,7 @@ smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 virtual-clock = []
 
 [dependencies]
+game_fs = { path = "../game_fs" }
 game-network = { path = "../game-network", optional = true, default-features = false }
 rustc-hash = "2"
 anyhow.workspace = true

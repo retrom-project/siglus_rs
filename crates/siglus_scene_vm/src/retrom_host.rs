@@ -131,6 +131,18 @@ impl RetromGame {
     }
 }
 
+/// Install an in-memory `RTXTTHK1` text hook dictionary before engine creation.
+#[wasm_bindgen]
+pub fn retrom_set_text_hook(bytes: &[u8]) -> Result<(), JsValue> {
+    game_fs::set_text_hook(bytes).map_err(js_error)
+}
+
+/// Clear any previously installed text hook so hooks never leak across sessions.
+#[wasm_bindgen]
+pub fn retrom_clear_text_hook() {
+    game_fs::clear_text_hook();
+}
+
 /// Recover from the original pair before installing a translated resource view.
 /// No executable or patch DLL is ever run or needed by this ABI.
 #[wasm_bindgen]

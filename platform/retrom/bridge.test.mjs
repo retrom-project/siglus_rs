@@ -39,6 +39,11 @@ async function fixture(failure, hooks = {}) {
     const CachedAudioContext = AudioContext;
     export default async () => {if (failure === "init") throw Error("init failed"); return {memory};};
     export function retrom_resource_key() {return "";}
+    export function retrom_clear_text_hook() {calls.push("hook:clear");}
+    export function retrom_set_text_hook(bytes) {
+      if (failure === "textHook") throw Error("invalid RTXTTHK1");
+      calls.push("hook:set:" + bytes.length);
+    }
     export function launcherClearFonts() {calls.push("fonts:clear");}
     export function launcherAddFont(bytes) {calls.push("fonts:add:" + bytes.length);}
     export class RetromRenderer {static async create() {return new RetromRenderer();}}
@@ -259,13 +264,38 @@ test("framebuffer bridge forwards overlayRoots and registers overlayFontPath bef
     overlayFontPath: ".retrom/patches/cn/patch.ttf",
     readFile: async (_path, _off, len) => new Uint8Array(len).fill(7),
   });
-  assert.deepEqual(f.calls.slice(0, 4), [
+  assert.deepEqual(f.calls.slice(0, 5), [
+    "hook:clear",
     'view:[".retrom/patches/cn"]',
     "fonts:clear",
     "fonts:add:12",
     "fb:create:reallive:gbk",
   ]);
   await session.close();
+});
+
+test("bridge clears text hook by default and forwards Uint8Array or ArrayBuffer before engine creation", async () => {
+  const f = await fixture();
+  const s1 = await f.create();
+  assert.equal(f.calls[0], "hook:clear");
+  assert.ok(!f.calls.some(c => c.startsWith("hook:set:")));
+  await s1.close();
+
+  f.calls.length = 0;
+  const s2 = await f.create({textHook: new Uint8Array([1, 2, 3, 4])});
+  assert.deepEqual(f.calls.slice(0, 2), ["hook:clear", "hook:set:4"]);
+  await s2.close();
+
+  f.calls.length = 0;
+  const ab = new ArrayBuffer(8);
+  const s3 = await f.create({engine: "reallive", nls: "auto", language: undefined, textHook: ab});
+  assert.deepEqual(f.calls.slice(0, 2), ["hook:clear", "hook:set:8"]);
+  assert.ok(f.calls.indexOf("hook:set:8") < f.calls.indexOf("fb:create:reallive:auto"));
+  await s3.close();
+
+  const fBad = await fixture();
+  await assert.rejects(fBad.create({textHook: new Uint8Array(0)}), /SIGLUS_TEXT_HOOK_INVALID/);
+  await assert.rejects(fBad.create({textHook: "bad"}), /SIGLUS_TEXT_HOOK_INVALID/);
 });
 
 test("framebuffer bridge skips redundant putImageData when frame_generation is unchanged", async () => {

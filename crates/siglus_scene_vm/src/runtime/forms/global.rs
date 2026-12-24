@@ -1070,7 +1070,7 @@ fn dispatch_selbtn_command(ctx: &mut CommandContext, form_id: u32, args: &[Value
     if op != constants::elm_value::GLOBAL_SELBTN_START {
         let (template_no, mut choices) = parse_selbtn_choices(args);
         for choice in &mut choices {
-            choice.text = expand_name_flags(ctx, &choice.text);
+            choice.text = ctx.expand_and_translate_text(&choice.text);
         }
         let capture_flag = named_i64(args, 1).unwrap_or(0) != 0;
         let sel_start_call_scn = args
@@ -1949,7 +1949,7 @@ fn namae_flag_element(ctx: &CommandContext, name: &str) -> Option<Vec<i32>> {
 /// C++ eng_message.cpp::tnm_msg_proc_expand_namae_flag (a24ea4b).
 /// Expand only at message presentation, never when reading string literals or
 /// assigning name flags. Inserted names are not recursively expanded.
-pub(super) fn expand_name_flags(ctx: &CommandContext, text: &str) -> String {
+pub(crate) fn expand_name_flags(ctx: &CommandContext, text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -2101,6 +2101,8 @@ fn dispatch_global_message_command(
             if let Some(s) = global_message_arg_str(args)
                 && !s.is_empty()
             {
+                let translated = ctx.expand_and_translate_text(s);
+                let s = translated.as_str();
                 syscom::append_current_save_message(ctx, s);
                 ctx.ui.show_message_bg(true);
                 ctx.ui.append_message(s);
@@ -2135,7 +2137,7 @@ fn dispatch_global_message_command(
         constants::elm_value::GLOBAL_SET_NAMAE => {
             let name = global_message_arg_str(args).unwrap_or("");
             if !stage::cd_name_current_mwnd(ctx, name) {
-                ctx.ui.set_name(name.to_string());
+                ctx.ui.set_name(ctx.expand_and_translate_speaker(name, name));
             }
             push_global_message_ok(ctx);
             Ok(true)
@@ -2766,6 +2768,211 @@ mod namae_flag_tests {
                 .unwrap()
         );
         assert_eq!(ctx.globals.selbtn.choices[0].text, "夏樹へ");
+    }
+
+    #[test]
+    fn text_hook_translates_dialogue_speakers_choices_msgbk_and_preserves_colors() {
+        use super::{CommandContext, Value, stage};
+        use crate::runtime::tables::NamaeEntry;
+        use game_fs::text_hook::TextHook;
+        use std::sync::Arc;
+
+        let payload = TextHook::encode(
+            true,
+            &[("春人", "春日"), ("アリス", "爱丽丝")],
+            &[],
+            &[
+                ("おはよう！", "早上好！"),
+                ("『％Ａ　％Ｂ』でよろしいですか？", "『％Ａ　％Ｂ』可以吗？"),
+                ("公園へ行く", "去公园"),
+                ("部屋に残る", "留在房间"),
+                ("履歴テキスト", "历史文本"),
+                ("タイトル文字", "标题文字"),
+                ("確認メッセージ", "确认消息"),
+            ],
+        );
+        let hook = Arc::new(TextHook::parse(&payload).expect("valid RTXTTHK1"));
+
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.set_text_hook(Some(hook));
+        assert!(ctx.text_hook_font_priority());
+        assert!(ctx.font_cache.font_priority());
+
+        // Set up local name flags and a Gameexe speaker color entry.
+        let local = forms::codes::ELM_GLOBAL_NAMAE_LOCAL as u32;
+        ctx.globals
+            .str_lists
+            .insert(local, vec!["青木".into(), "春人".into()]);
+        ctx.tables.namae_entries.push(NamaeEntry {
+            source: "speaker_key".into(),
+            display: "％Ｂ".into(),
+            color_mod: 1,
+            moji_color_no: 7,
+            shadow_color_no: 8,
+            fuchi_color_no: 9,
+        });
+
+        // 1. Speaker name: translates expanded display name while preserving Gameexe colors.
+        assert!(stage::cd_name_current_mwnd(&mut ctx, "speaker_key"));
+        assert_eq!(ctx.ui.name_text(), Some("春日"));
+        let mwnd = ctx
+            .globals
+            .stage_forms
+            .values()
+            .flat_map(|st| st.mwnd_lists.values())
+            .flat_map(|list| list.iter())
+            .find(|m| !m.name_text.is_empty())
+            .expect("active mwnd with speaker");
+        assert_eq!(mwnd.name_text, "春日");
+        assert_eq!(mwnd.chara_color_mod, Some(1));
+        assert_eq!(mwnd.chara_moji_color, Some(7));
+        assert_eq!(mwnd.chara_shadow_color, Some(8));
+        assert_eq!(mwnd.chara_fuchi_color, Some(9));
+
+        // 2. Dialogue: raw template key with ％Ａ/％Ｂ translates and expands player names.
+        assert!(stage::cd_text_current_mwnd(
+            &mut ctx,
+            "『％Ａ　％Ｂ』でよろしいですか？",
+            0
+        ));
+        assert_eq!(ctx.ui.message_text(), Some("『青木　春人』可以吗？"));
+        assert_eq!(
+            ctx.globals.syscom.current_save_message,
+            "『青木　春人』可以吗？"
+        );
+        assert!(ctx.globals.msgbk_forms.values().any(|history| {
+            history
+                .history
+                .iter()
+                .any(|entry| entry.msg_str == "『青木　春人』可以吗？")
+        }));
+
+        // 3. Direct literal dialogue translation.
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "おはよう！", 1));
+        assert_eq!(
+            ctx.ui.message_text(),
+            Some("『青木　春人』可以吗？早上好！")
+        );
+
+        // 4. SELBTN choices are translated prior to layout.
+        let op = crate::runtime::constants::elm_value::GLOBAL_SELBTN_READY;
+        assert!(
+            super::dispatch_selbtn_command(
+                &mut ctx,
+                op as u32,
+                &[Value::Str("公園へ行く".into()), Value::Str("部屋に残る".into())],
+            )
+            .unwrap()
+        );
+        assert_eq!(ctx.globals.selbtn.choices[0].text, "去公园");
+        assert_eq!(ctx.globals.selbtn.choices[1].text, "留在房间");
+
+        // 5. MSGBK direct commands translate inserted messages and speaker names.
+        ctx.current_scene_no = Some(0);
+        ctx.current_line_no = 42;
+        let msgbk_form = ctx.ids.form_global_msgbk as i32;
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![msgbk_form, crate::runtime::constants::MSGBK_INSERT_MSG],
+            al_id: 0,
+            ret_form: 0,
+        });
+        assert!(
+            crate::runtime::forms::msgbk::dispatch(&mut ctx, &[Value::Str("履歴テキスト".into())])
+                .unwrap()
+        );
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![msgbk_form, crate::runtime::constants::MSGBK_ADD_NAMAE],
+            al_id: 0,
+            ret_form: 0,
+        });
+        assert!(
+            crate::runtime::forms::msgbk::dispatch(&mut ctx, &[Value::Str("アリス".into())])
+                .unwrap()
+        );
+        ctx.vm_call = None;
+        let msgbk = ctx
+            .globals
+            .msgbk_forms
+            .get(&ctx.ids.form_global_msgbk)
+            .expect("msgbk state");
+        assert!(msgbk.history.iter().any(|e| e.msg_str == "历史文本"));
+        assert!(msgbk.history.iter().any(|e| e.disp_name == "爱丽丝"));
+
+        // 6. Stage string object translates at display boundary while preserving script string_value.
+        let stage_form = ctx.ids.form_global_stage as i32;
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![
+                stage_form,
+                crate::runtime::forms::codes::ELM_ARRAY,
+                1,
+                crate::runtime::constants::STAGE_OBJECT,
+                crate::runtime::forms::codes::ELM_ARRAY,
+                0,
+                crate::runtime::constants::OBJECT_CREATE_STRING,
+            ],
+            al_id: 1,
+            ret_form: 0,
+        });
+        assert!(
+            stage::dispatch(
+                &mut ctx,
+                &[Value::Str("タイトル文字".into()), Value::Int(1)],
+            )
+            .unwrap()
+        );
+        ctx.vm_call = None;
+        let obj = &ctx.globals.stage_forms[&(stage_form as u32)].object_lists[&1][0];
+        assert_eq!(obj.string_value.as_deref(), Some("タイトル文字"));
+        match &obj.backend {
+            crate::runtime::globals::ObjectBackend::String { glyphs, .. } => {
+                // "标题文字" has 4 chars vs "タイトル文字" 6 chars.
+                assert_eq!(glyphs.len(), "标题文字".chars().count());
+            }
+            other => panic!("expected ObjectBackend::String, got {other:?}"),
+        }
+
+        // 7. MWND.SEL choices are translated prior to layout.
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![
+                stage_form,
+                crate::runtime::forms::codes::ELM_ARRAY,
+                1,
+                crate::runtime::constants::STAGE_MWND,
+                crate::runtime::forms::codes::ELM_ARRAY,
+                0,
+                crate::runtime::constants::MWND_SEL,
+            ],
+            al_id: 0,
+            ret_form: 10,
+        });
+        assert!(
+            stage::dispatch(
+                &mut ctx,
+                &[Value::Str("公園へ行く".into()), Value::Str("部屋に残る".into())],
+            )
+            .unwrap()
+        );
+        ctx.vm_call = None;
+        let sel = ctx.globals.stage_forms[&(stage_form as u32)].mwnd_lists[&1][0]
+            .selection
+            .as_ref()
+            .expect("mwnd selection");
+        assert_eq!(sel.choices[0].text, "去公园");
+        assert_eq!(sel.choices[1].text, "留在房间");
+
+        // 8. System messagebox overlay translates modal text without mutating raw history.
+        ctx.request_system_messagebox_no_return(
+            17,
+            false,
+            "確認メッセージ".into(),
+            vec![crate::runtime::globals::SystemMessageBoxButton {
+                label: "公園へ行く".into(),
+                value: 0,
+            }],
+        );
+        ctx.tick_frame();
+        assert!(ctx.ui.sys.text.contains("确认消息"));
+        assert!(ctx.ui.sys.text.contains("去公园"));
     }
 
     #[test]

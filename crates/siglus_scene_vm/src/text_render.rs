@@ -150,6 +150,7 @@ pub struct FontCache {
     /// again (each scan read whole files, tens of MiB, per switch).
     resolved: std::collections::HashMap<String, (FontArc, Option<PathBuf>, u32)>,
     project_dir: Option<PathBuf>,
+    font_priority: bool,
     fallback_files: OnceLock<Vec<FallbackFontFile>>,
     glyph_fallbacks: Mutex<std::collections::HashMap<char, Option<(usize, usize)>>>,
 }
@@ -216,9 +217,32 @@ impl FontCache {
             requested_name_spelling: String::new(),
             resolved: std::collections::HashMap::new(),
             project_dir: None,
+            font_priority: false,
             fallback_files: OnceLock::new(),
             glyph_fallbacks: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub fn font_priority(&self) -> bool {
+        self.font_priority
+    }
+
+    /// Prioritizes the compile-time embedded CJK font (Noto Sans SC) ahead of
+    /// project-local and platform Japanese fonts so translated CJK text avoids
+    /// missing glyphs.
+    pub fn set_font_priority(&mut self, enabled: bool) {
+        if self.font_priority == enabled {
+            return;
+        }
+        self.font_priority = enabled;
+        self.font = None;
+        self.loaded_from = None;
+        self.loaded_face_index = 0;
+        self.requested_name.clear();
+        self.requested_name_spelling.clear();
+        self.resolved.clear();
+        self.fallback_files = OnceLock::new();
+        self.glyph_fallbacks = Mutex::new(std::collections::HashMap::new());
     }
 
     pub fn layout_profile(&self) -> crate::text_layout::TextLayoutProfile {
@@ -334,6 +358,15 @@ impl FontCache {
 
     fn fallback_files(&self) -> &[FallbackFontFile] {
         self.fallback_files.get_or_init(|| {
+            let embedded_entry = || {
+                FontRef::try_from_slice(DEFAULT_FONT_BYTES).ok().map(|mut font| {
+                    let _ = font.set_variation(b"wght", 400.0);
+                    FallbackFontFile {
+                        path: PathBuf::from("embedded:default-font"),
+                        faces: OnceLock::from(vec![FontArc::from(font)]),
+                    }
+                })
+            };
             let mut paths = Vec::new();
             if let Some(project) = &self.project_dir {
                 for dir in project_font_dirs(project) {
@@ -354,19 +387,25 @@ impl FontCache {
             }
             paths.extend(platform_font_candidates());
             let mut seen = HashSet::new();
-            let mut files: Vec<_> = paths
-                .into_iter()
-                .filter(|path| seen.insert(path.clone()))
-                .map(|path| FallbackFontFile {
-                    path,
-                    faces: OnceLock::new(),
-                })
-                .collect();
-            if let Ok(font) = FontRef::try_from_slice(DEFAULT_FONT_BYTES) {
-                files.push(FallbackFontFile {
-                    path: PathBuf::from("embedded:default-font"),
-                    faces: OnceLock::from(vec![FontArc::from(font)]),
-                });
+            let mut files = Vec::new();
+            if self.font_priority
+                && let Some(entry) = embedded_entry()
+            {
+                files.push(entry);
+            }
+            files.extend(
+                paths
+                    .into_iter()
+                    .filter(|path| seen.insert(path.clone()))
+                    .map(|path| FallbackFontFile {
+                        path,
+                        faces: OnceLock::new(),
+                    }),
+            );
+            if !self.font_priority
+                && let Some(entry) = embedded_entry()
+            {
+                files.push(entry);
             }
             files
         })
@@ -433,6 +472,10 @@ impl FontCache {
         self.loaded_from = None;
         self.loaded_face_index = 0;
         self.requested_name = normalized.clone();
+
+        if self.font_priority && self.try_load_embedded_default_font() {
+            return true;
+        }
 
         let dirs = project_font_dirs(project_dir);
 
@@ -3273,6 +3316,39 @@ mod fallback_tests {
         cache.load_for_project_named(Path::new("different-game"), "default");
         assert!(cache.fallback_files.get().is_none());
         assert!(cache.glyph_fallbacks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn font_priority_elevates_embedded_cjk_font_over_project_fonts_and_fallbacks() {
+        let project = FontProject::new();
+        let project_font = project.write("font", "primary.ttf", &primary_font_bytes());
+        let mut cache = FontCache::new();
+        assert!(!cache.font_priority());
+        assert!(cache.load_for_project_named(&project.0, ""));
+        assert_eq!(cache.loaded_from(), Some(project_font.as_path()));
+        assert_eq!(cache.font.as_ref().unwrap().glyph_id('中').0, 0);
+
+        // Enabling font_priority invalidates the cached Japanese/project face
+        // and selects the compile-time embedded Noto Sans SC face first.
+        cache.set_font_priority(true);
+        assert!(cache.font_priority());
+        assert!(cache.load_for_project_named(&project.0, "ＭＳ ゴシック"));
+        assert!(
+            cache
+                .loaded_from()
+                .unwrap()
+                .ends_with(embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap())
+        );
+        assert_ne!(cache.font.as_ref().unwrap().glyph_id('中').0, 0);
+        assert_eq!(
+            cache.fallback_files().first().map(|f| f.path.as_path()),
+            Some(Path::new("embedded:default-font"))
+        );
+
+        // Disabling font_priority restores the original project-first lookup.
+        cache.set_font_priority(false);
+        assert!(cache.load_for_project_named(&project.0, ""));
+        assert_eq!(cache.loaded_from(), Some(project_font.as_path()));
     }
 }
 

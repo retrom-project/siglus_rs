@@ -556,6 +556,17 @@ impl UiRuntime {
         }
     }
 
+    pub fn set_font_priority(&mut self, enabled: bool) {
+        if self.font_cache.font_priority() != enabled {
+            self.font_cache.set_font_priority(enabled);
+            self.mwnd.msg.text_dirty = true;
+            self.mwnd.name.text_dirty = true;
+        }
+        for child in self.mwnd_instances.values_mut() {
+            child.set_font_priority(enabled);
+        }
+    }
+
     pub fn set_text_colors(&mut self, text_color: (u8, u8, u8), shadow_color: (u8, u8, u8)) {
         self.set_text_colors_full(text_color, shadow_color, None);
     }
@@ -2416,8 +2427,11 @@ impl UiRuntime {
             if Some(key) == primary {
                 self.apply_mwnd_projection(&proj);
             } else {
+                let font_priority = self.font_cache.font_priority();
                 let child = self.mwnd_instances.entry(key).or_insert_with(|| {
-                    Box::new(UiRuntime::with_layout_profile(self.layout_profile))
+                    let mut child = UiRuntime::with_layout_profile(self.layout_profile);
+                    child.set_font_priority(font_priority);
+                    Box::new(child)
                 });
                 child.apply_mwnd_projection(&proj);
             }

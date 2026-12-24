@@ -11,6 +11,8 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+pub mod text_hook;
+
 const RANGE_CHUNK_BYTES: usize = 256 * 1024;
 const READER_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -484,6 +486,41 @@ static HOST_FONTS: std::sync::Mutex<Vec<std::sync::Arc<Vec<u8>>>> =
     std::sync::Mutex::new(Vec::new());
 static STATIC_HOST_FONTS: std::sync::Mutex<Vec<&'static [u8]>> =
     std::sync::Mutex::new(Vec::new());
+static TEXT_HOOK: std::sync::Mutex<Option<std::sync::Arc<text_hook::TextHook>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs an `RTXTTHK1` text hook table for subsequent game sessions.
+pub fn set_text_hook(bytes: &[u8]) -> Result<(), String> {
+    let parsed = text_hook::TextHook::parse(bytes)?;
+    set_text_hook_instance(Some(std::sync::Arc::new(parsed)));
+    Ok(())
+}
+
+/// Replaces the current session text hook directly.
+pub fn set_text_hook_instance(hook: Option<std::sync::Arc<text_hook::TextHook>>) {
+    match TEXT_HOOK.lock() {
+        Ok(mut slot) => *slot = hook,
+        Err(poisoned) => *poisoned.into_inner() = hook,
+    }
+}
+
+/// Clears any installed session text hook so hooks never leak across runs.
+pub fn clear_text_hook() {
+    set_text_hook_instance(None);
+}
+
+/// Returns the currently installed session text hook, if any.
+pub fn text_hook() -> Option<std::sync::Arc<text_hook::TextHook>> {
+    match TEXT_HOOK.lock() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Whether the installed text hook requests CJK font priority.
+pub fn text_hook_font_priority() -> bool {
+    text_hook().is_some_and(|hook| hook.font_priority())
+}
 
 /// Registers a font file supplied by the host app (for example the system
 /// CJK font on iOS, or a font the web page downloaded).  Engines try host

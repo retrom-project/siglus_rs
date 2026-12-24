@@ -4686,14 +4686,16 @@ impl<'a> SceneVm<'a> {
                     &text,
                     rf_flag_no as i64,
                 ) {
-                    self.ctx.ui.set_message(text);
+                    let translated = self.ctx.expand_and_translate_text(&text);
+                    self.ctx.ui.set_message(translated);
                 }
                 self.drain_runtime_save_load_requests()?;
             }
             CD_NAME => {
                 let name = self.pop_str()?;
                 if !crate::runtime::forms::stage::cd_name_current_mwnd(&mut self.ctx, &name) {
-                    self.ctx.ui.set_name(name);
+                    let translated = self.ctx.expand_and_translate_speaker(&name, &name);
+                    self.ctx.ui.set_name(translated);
                 }
                 self.drain_runtime_save_load_requests()?;
             }

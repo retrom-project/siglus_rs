@@ -6552,9 +6552,10 @@ fn update_string_backend_with_layers(
     stage_idx: i64,
 ) {
     let source_text = obj.string_value.clone().unwrap_or_default();
+    let display_text = ctx.translate_hook_text(&source_text);
     let vertical = ctx.tables.mwnd_render.vertical_writing;
     let (positioned, layout_w, layout_h) =
-        object_string_glyph_layout(ctx, obj, &source_text, vertical);
+        object_string_glyph_layout(ctx, obj, &display_text, vertical);
 
     let disp = obj.lookup_int_prop(&ctx.ids, ctx.ids.obj_disp).unwrap_or(0) != 0;
     let x = if ctx.ids.obj_x != 0 {
@@ -15049,7 +15050,7 @@ fn wait_after_mwnd_print_if_needed(ctx: &mut CommandContext, m: &mut MwndState) 
 
 pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i64) -> bool {
     ctx.prepare_text_font();
-    let text = super::global::expand_name_flags(ctx, text);
+    let text = ctx.expand_and_translate_text(text);
     let text = text.as_str();
     let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
     ctx.globals.last_mwnd_stage_idx = stage_idx;
@@ -15105,7 +15106,7 @@ pub fn cd_name_current_mwnd(ctx: &mut CommandContext, name: &str) -> bool {
         if m.name_text.is_empty() {
             super::syscom::reveal_config_voice_name(ctx, name);
             let resolved_name = resolve_gameexe_namae(&ctx.tables, name);
-            let display_name = super::global::expand_name_flags(ctx, &resolved_name.display);
+            let display_name = ctx.expand_and_translate_speaker(name, &resolved_name.display);
             m.chara_color_mod = resolved_name.color_mod;
             m.chara_moji_color = resolved_name.moji_color_no;
             m.chara_shadow_color = resolved_name.shadow_color_no;
@@ -15443,7 +15444,7 @@ fn dispatch_mwnd_item_op(
                 .and_then(|v| v.as_str())
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()))
                 .unwrap_or("");
-            let msg = super::global::expand_name_flags(ctx, msg);
+            let msg = ctx.expand_and_translate_text(msg);
             let msg = msg.as_str();
             if !msg.is_empty() {
                 let overflow = mwnd_append_styled_text(ctx, m, msg);
@@ -15467,6 +15468,8 @@ fn dispatch_mwnd_item_op(
                 .and_then(|v| v.as_str())
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()))
                 .unwrap_or("");
+            let msg = ctx.translate_hook_text(msg);
+            let msg = msg.as_ref();
             let overflow = if msg.is_empty() {
                 String::new()
             } else {
@@ -15571,7 +15574,7 @@ fn dispatch_mwnd_item_op(
                 .unwrap_or("");
             super::syscom::reveal_config_voice_name(ctx, s);
             let resolved_name = resolve_gameexe_namae(&ctx.tables, s);
-            let display_name = super::global::expand_name_flags(ctx, &resolved_name.display);
+            let display_name = ctx.expand_and_translate_speaker(s, &resolved_name.display);
             m.chara_color_mod = resolved_name.color_mod;
             m.chara_moji_color = resolved_name.moji_color_no;
             m.chara_shadow_color = resolved_name.shadow_color_no;
@@ -15602,7 +15605,7 @@ fn dispatch_mwnd_item_op(
             ctx.request_read_flag_no_for_mwnd(form_id, stage_idx, mwnd_idx);
             let mut choices = parse_mwnd_selection_args(script_args, rhs);
             for choice in &mut choices {
-                choice.text = super::global::expand_name_flags(ctx, &choice.text);
+                choice.text = ctx.expand_and_translate_text(&choice.text);
             }
             let cancel_enable = matches!(k, MwndOpKind::SelCancel | MwndOpKind::SelMsgCancel);
             let close_mwnd = matches!(k, MwndOpKind::Sel | MwndOpKind::SelCancel);
@@ -15648,7 +15651,7 @@ fn dispatch_mwnd_item_op(
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()));
             if let Some(text) = s {
                 m.ruby_pending = Some(MwndRubyPendingState {
-                    text: super::global::expand_name_flags(ctx, text),
+                    text: ctx.expand_and_translate_text(text),
                     start_pos: None,
                 });
             } else {

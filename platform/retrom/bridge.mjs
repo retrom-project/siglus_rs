@@ -55,10 +55,26 @@ export async function create(options) {
       RetromGame,
       RetromFramebufferGame,
       retrom_resource_key,
+      retrom_set_text_hook,
+      retrom_clear_text_hook,
       launcherAddFont,
       launcherClearFonts,
     } = await import("./pkg/siglus_scene_vm.js");
     const wasm = await init({module_or_path: options.wasmURL});
+    retrom_clear_text_hook?.();
+    if (options.textHook != null) {
+      const hookBytes = options.textHook instanceof Uint8Array
+        ? options.textHook
+        : ArrayBuffer.isView(options.textHook)
+          ? new Uint8Array(options.textHook.buffer, options.textHook.byteOffset, options.textHook.byteLength)
+          : (options.textHook instanceof ArrayBuffer || Object.prototype.toString.call(options.textHook) === "[object ArrayBuffer]")
+            ? new Uint8Array(options.textHook)
+            : null;
+      if (!hookBytes || !hookBytes.byteLength || typeof retrom_set_text_hook !== "function") {
+        throw new Error("SIGLUS_TEXT_HOOK_INVALID");
+      }
+      retrom_set_text_hook(hookBytes);
+    }
     const overlayRoots = Array.isArray(options.overlayRoots)
       ? options.overlayRoots.filter(root => typeof root === "string" && root.trim().length > 0)
       : [];

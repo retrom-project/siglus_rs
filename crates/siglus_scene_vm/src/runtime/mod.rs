@@ -427,6 +427,8 @@ pub struct CommandContext {
     pub ui: ui::UiRuntime,
     /// Shared font cache for stage/object text rendering.
     pub font_cache: FontCache,
+    /// Optional in-memory `RTXTTHK1` text translation hook.
+    pub text_hook: Option<Arc<game_fs::text_hook::TextHook>>,
 
     /// Runtime-visible input state (button manager, waits, runtime systems).
     pub input: input::InputState,
@@ -1574,6 +1576,15 @@ impl CommandContext {
         let solid_white = images.solid_rgba((255, 255, 255, 255));
         let tonecurve = tonecurve::ToneCurveRuntime::new(&project_dir);
 
+        let text_hook = game_fs::text_hook();
+        let font_priority = text_hook.as_ref().is_some_and(|hook| hook.font_priority());
+        let mut ui =
+            ui::UiRuntime::with_layout_profile(crate::text_layout::TextLayoutProfile::UnicodeCells);
+        ui.set_font_priority(font_priority);
+        let mut font_cache =
+            FontCache::with_layout_profile(crate::text_layout::TextLayoutProfile::UnicodeCells);
+        font_cache.set_font_priority(font_priority);
+
         let mut ctx = Self {
             images,
             layers: LayerManager::default(),
@@ -1593,12 +1604,9 @@ impl CommandContext {
             ids,
             int_vec_pool: IntVecPool::default(),
             gfx: graphics::GfxRuntime::default(),
-            ui: ui::UiRuntime::with_layout_profile(
-                crate::text_layout::TextLayoutProfile::UnicodeCells,
-            ),
-            font_cache: FontCache::with_layout_profile(
-                crate::text_layout::TextLayoutProfile::UnicodeCells,
-            ),
+            ui,
+            font_cache,
+            text_hook,
             input: input::InputState::default(),
             script_input: input::InputState::default(),
             wait: wait::VmWait::default(),
@@ -1736,6 +1744,77 @@ impl CommandContext {
         // C_jitan_cnv itself defensively clamps 100..400.  Preserve the latter
         // for values loaded from legacy config data.
         cfg(GET_JITAN_SPEED, original.jitan_speed).clamp(100, 400) as u16
+    }
+
+    pub fn set_text_hook(&mut self, hook: Option<Arc<game_fs::text_hook::TextHook>>) {
+        let font_priority = hook.as_ref().is_some_and(|h| h.font_priority());
+        self.text_hook = hook;
+        self.font_cache.set_font_priority(font_priority);
+        self.ui.set_font_priority(font_priority);
+        self.prepare_text_font();
+    }
+
+    pub fn text_hook_font_priority(&self) -> bool {
+        self.text_hook
+            .as_ref()
+            .is_some_and(|hook| hook.font_priority())
+    }
+
+    pub(crate) fn translate_hook_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.text_hook.as_deref() {
+            Some(hook) if !text.is_empty() => hook.translate_text(text),
+            _ => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    pub(crate) fn translate_hook_speaker<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.text_hook.as_deref() {
+            Some(hook) if !name.is_empty() => hook.translate_speaker(name),
+            _ => std::borrow::Cow::Borrowed(name),
+        }
+    }
+
+    /// Expands Siglus `＊Ａ`/`％Ａ` name flags and applies any active text hook.
+    /// Checks expanded text first, then falls back to raw template text (expanding
+    /// name flags on the translated template if matched).
+    pub(crate) fn expand_and_translate_text(&self, raw: &str) -> String {
+        let expanded = forms::global::expand_name_flags(self, raw);
+        let Some(hook) = self.text_hook.as_deref() else {
+            return expanded;
+        };
+        if let Some(mapped) = hook.resolve_text(&expanded) {
+            return mapped;
+        }
+        if expanded != raw
+            && let Some(mapped_raw) = hook.resolve_text(raw)
+        {
+            return forms::global::expand_name_flags(self, &mapped_raw);
+        }
+        expanded
+    }
+
+    /// Expands name flags on a Gameexe-resolved speaker display string and applies
+    /// any active text hook while keeping Gameexe color/voice metadata intact.
+    pub(crate) fn expand_and_translate_speaker(&self, raw: &str, gameexe_display: &str) -> String {
+        let expanded = forms::global::expand_name_flags(self, gameexe_display);
+        let Some(hook) = self.text_hook.as_deref() else {
+            return expanded;
+        };
+        if let Some(mapped) = hook.resolve_speaker(&expanded) {
+            return mapped;
+        }
+        if gameexe_display != expanded
+            && let Some(mapped) = hook.resolve_speaker(gameexe_display)
+        {
+            return forms::global::expand_name_flags(self, &mapped);
+        }
+        if raw != expanded
+            && raw != gameexe_display
+            && let Some(mapped) = hook.resolve_speaker(raw)
+        {
+            return forms::global::expand_name_flags(self, &mapped);
+        }
+        expanded
     }
 
     pub(crate) fn prepare_text_font(&mut self) {
@@ -2364,8 +2443,12 @@ impl CommandContext {
         self.solid_white = self.images.solid_rgba((255, 255, 255, 255));
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
-        self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
-        self.font_cache = FontCache::with_layout_profile(self.font_cache.layout_profile());
+        let layout_profile = self.font_cache.layout_profile();
+        let font_priority = self.text_hook_font_priority();
+        self.ui = ui::UiRuntime::with_layout_profile(layout_profile);
+        self.ui.set_font_priority(font_priority);
+        self.font_cache = FontCache::with_layout_profile(layout_profile);
+        self.font_cache.set_font_priority(font_priority);
         self.wait = wait::VmWait::default();
         self.stack.clear();
 
@@ -5543,7 +5626,7 @@ impl CommandContext {
             return true;
         }
 
-        let mut text = modal.text.clone();
+        let mut text = self.translate_hook_text(&modal.text).into_owned();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -5554,7 +5637,7 @@ impl CommandContext {
             } else {
                 text.push_str("  ");
             }
-            text.push_str(&button.label);
+            text.push_str(&self.translate_hook_text(&button.label));
             if index == modal.cursor {
                 text.push_str(" ◀");
             }

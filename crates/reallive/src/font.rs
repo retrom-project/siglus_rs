@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, ScaleFont, VariableFont, point};
 
 const MAX_BUNDLED_FONT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BUNDLED_FONTS: usize = 4;
@@ -80,13 +80,19 @@ fn load_faces_static(bytes: &'static [u8]) -> Vec<FontArc> {
         faces
             .into_iter()
             .nth(preferred)
-            .map(FontArc::new)
+            .map(|mut face| {
+                let _ = face.set_variation(b"wght", 400.0);
+                FontArc::new(face)
+            })
             .into_iter()
             .collect()
     } else {
         FontRef::try_from_slice(bytes)
             .ok()
-            .map(FontArc::new)
+            .map(|mut face| {
+                let _ = face.set_variation(b"wght", 400.0);
+                FontArc::new(face)
+            })
             .into_iter()
             .collect()
     }
@@ -172,11 +178,21 @@ impl FontSet {
 
     /// Loads explicit host/overlay fonts first, then any bundled `.ttf`/`.otf`/`.ttc`
     /// fonts in the game root (or `fonts/`), followed by embedded static and system
-    /// CJK fallback fonts.
+    /// CJK fallback fonts. When `font_priority` is enabled (via `RTXTTHK1`), the
+    /// embedded CJK static font is elevated ahead of bundled Japanese game fonts.
     pub fn load_for_game(root: &Path) -> Self {
+        Self::load_for_game_with_priority(root, game_fs::text_hook_font_priority())
+    }
+
+    pub fn load_for_game_with_priority(root: &Path, font_priority: bool) -> Self {
         let mut faces = Vec::new();
         for bytes in game_fs::host_fonts() {
             faces.extend(load_faces(bytes.as_ref().clone()));
+        }
+        if font_priority {
+            for bytes in game_fs::static_host_fonts() {
+                faces.extend(load_faces_static(bytes));
+            }
         }
         if !root.as_os_str().is_empty() {
             for path in discover_bundled_font_paths(root) {
@@ -191,8 +207,10 @@ impl FontSet {
                 }
             }
         }
-        for bytes in game_fs::static_host_fonts() {
-            faces.extend(load_faces_static(bytes));
+        if !font_priority {
+            for bytes in game_fs::static_host_fonts() {
+                faces.extend(load_faces_static(bytes));
+            }
         }
         Self::append_native_fallbacks(&mut faces);
         Self {

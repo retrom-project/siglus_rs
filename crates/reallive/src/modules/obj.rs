@@ -503,7 +503,8 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         1024 => {
             let text = if Machine::param_count(command) > t.args {
-                machine.str_param(command, t.args)?
+                let raw = machine.str_param(command, t.args)?;
+                machine.sys.translate_hook_text(&raw)
             } else {
                 String::new()
             };
@@ -1003,7 +1004,8 @@ pub fn creation(machine: &mut Machine, command: &Command) -> Result<Next> {
             }
         }
         1200 => {
-            let text = machine.str_param(command, a)?;
+            let raw = machine.str_param(command, a)?;
+            let text = machine.sys.translate_hook_text(&raw);
             let v = ints_lenient(machine, command, a + 1)?;
             let object = install(machine, r, ObjectData::Text)?;
             object.params.text.text = text;

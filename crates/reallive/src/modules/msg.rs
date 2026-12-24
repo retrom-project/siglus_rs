@@ -30,11 +30,19 @@ pub fn multi_message(machine: &mut Machine, command: &Command) -> Result<Next> {
         if choice.blank {
             continue;
         }
-        let text = {
+        let expanded = {
             let memory = &machine.memory;
             textout::interpret_names(&choice.text, |local, index| {
                 memory.name(local, index).to_owned()
             })
+        };
+        let text = {
+            let memory = &machine.memory;
+            machine
+                .sys
+                .translate_hook_dialogue(&choice.text, expanded, |s| {
+                    textout::interpret_names(s, |local, index| memory.name(local, index).to_owned())
+                })
         };
         if text.is_empty() {
             continue;
@@ -66,9 +74,15 @@ pub fn multi_message(machine: &mut Machine, command: &Command) -> Result<Next> {
 
 /// Displays text from a text element or `strout`.
 pub fn textout(machine: &mut Machine, text: &str) -> Result<()> {
-    let text = {
+    let expanded = {
         let memory = &machine.memory;
         textout::interpret_names(text, |local, index| memory.name(local, index).to_owned())
+    };
+    let text = {
+        let memory = &machine.memory;
+        machine.sys.translate_hook_dialogue(text, expanded, |s| {
+            textout::interpret_names(s, |local, index| memory.name(local, index).to_owned())
+        })
     };
     if text.is_empty() {
         return Ok(());
@@ -432,5 +446,51 @@ mod tests {
         engine.input(InputEvent::Release(Button::Left));
         engine.tick(16);
         assert!(!engine.machine.sys.text.states[0].visible);
+    }
+
+    #[test]
+    fn text_hook_translates_reallive_speaker_and_dialogue() {
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-texthook-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Gameexe.ini"), "#SCREENSIZE_MOD=0\n").unwrap();
+
+        let mut code = asm::marker(0);
+        // Shift-JIS for "【鈴】「おはよう」"
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("【鈴】「おはよう」");
+        code.extend(crate::expr::encode::quoted(&sjis));
+        code.extend(asm::command(Opcode::new(0, 3, 17, 0), 0, &[])); // pause
+        code.extend(asm::line(1));
+
+        let seen0 = crate::scenario::build(&code, &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let mut engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let payload = game_fs::text_hook::TextHook::encode(
+            true,
+            &[("鈴", "铃")],
+            &[],
+            &[("「おはよう」", "「早上好」")],
+        );
+        engine.machine.sys.text_hook = Some(std::sync::Arc::new(
+            game_fs::text_hook::TextHook::parse(&payload).expect("valid hook"),
+        ));
+        engine.machine.sys.settings.message_no_wait = true;
+        engine.tick(16);
+
+        assert_eq!(engine.machine.sys.text.states[0].name, "铃");
+        let rendered: String = engine.machine.sys.text.states[0]
+            .chars
+            .iter()
+            .map(|ch| ch.c)
+            .collect();
+        assert!(rendered.contains("「早上好」"), "rendered={rendered:?}");
     }
 }

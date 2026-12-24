@@ -459,7 +459,8 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // grpTextout(text, x, y, dc, size, r, g, b)
         30 => {
-            let text = args.str(machine, 0)?;
+            let raw = args.str(machine, 0)?;
+            let text = machine.sys.translate_hook_text(&raw);
             let x = args.int(machine, 1)?;
             let y = args.int(machine, 2)?;
             let dc = args.int(machine, 3)?;

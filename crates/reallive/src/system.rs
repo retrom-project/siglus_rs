@@ -133,6 +133,8 @@ pub struct System {
     pub area_map_enabled: bool,
     pub sound: crate::sound::Sound,
     pub movie: Option<crate::movie::Movie>,
+    /// Optional in-memory `RTXTTHK1` text translation hook.
+    pub text_hook: Option<std::sync::Arc<game_fs::text_hook::TextHook>>,
 }
 
 impl Default for System {
@@ -183,8 +185,10 @@ impl System {
                 .map_or(1, |d| d.as_nanos() as u64)
                 | 1
         };
+        let text_hook = game_fs::text_hook();
+        let font_priority = text_hook.as_ref().is_some_and(|hook| hook.font_priority());
         let fonts = if options.fonts {
-            FontSet::load_for_game(&root)
+            FontSet::load_for_game_with_priority(&root, font_priority)
         } else {
             FontSet::empty()
         };
@@ -192,6 +196,7 @@ impl System {
         Self {
             sound,
             movie: None,
+            text_hook,
             gfx: Graphics {
                 tone_curves,
                 ..Graphics::new(&gameexe, fonts)
@@ -242,6 +247,33 @@ impl System {
             exbtn_hidden: Default::default(),
             databases: Default::default(),
         }
+    }
+
+    pub fn translate_hook_text(&self, text: &str) -> String {
+        match self.text_hook.as_deref() {
+            Some(hook) if !text.is_empty() => hook.translate_text(text).into_owned(),
+            _ => text.to_owned(),
+        }
+    }
+
+    pub fn translate_hook_dialogue(
+        &self,
+        raw: &str,
+        expanded: String,
+        expand: impl Fn(&str) -> String,
+    ) -> String {
+        let Some(hook) = self.text_hook.as_deref() else {
+            return expanded;
+        };
+        if let Some(mapped) = hook.resolve_text_with_speaker_prefix(&expanded) {
+            return mapped;
+        }
+        if expanded != raw
+            && let Some(mapped_raw) = hook.resolve_text_with_speaker_prefix(raw)
+        {
+            return expand(&mapped_raw);
+        }
+        expanded
     }
 
     pub fn request_fade_out(&mut self) {

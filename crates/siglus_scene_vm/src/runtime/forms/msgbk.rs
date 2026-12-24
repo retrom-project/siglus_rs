@@ -89,11 +89,12 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
         }
         crate::runtime::constants::MSGBK_INSERT_MSG => {
             let msg = arg_str(call.params, 0).unwrap_or("");
+            let msg = ctx.translate_hook_text(msg).into_owned();
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
             if scene_no >= 0 {
                 let st = msgbk_state_mut(ctx, form_id);
                 st.next();
-                st.add_msg(msg, msg, scene_no, line_no);
+                st.add_msg(&msg, &msg, scene_no, line_no);
             }
             ctx.push(Value::Int(0));
             Ok(true)
@@ -110,18 +111,20 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
         }
         crate::runtime::constants::MSGBK_ADD_NAMAE => {
             let name = arg_str(call.params, 0).unwrap_or("");
+            let name = ctx.translate_hook_speaker(name).into_owned();
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
             if scene_no >= 0 {
-                msgbk_state_mut(ctx, form_id).add_name(name, name, scene_no, line_no);
+                msgbk_state_mut(ctx, form_id).add_name(&name, &name, scene_no, line_no);
             }
             ctx.push(Value::Int(0));
             Ok(true)
         }
         crate::runtime::constants::MSGBK_ADD_MSG => {
             let msg = arg_str(call.params, 0).unwrap_or("");
+            let msg = ctx.translate_hook_text(msg).into_owned();
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
             if scene_no >= 0 {
-                msgbk_state_mut(ctx, form_id).add_msg(msg, msg, scene_no, line_no);
+                msgbk_state_mut(ctx, form_id).add_msg(&msg, &msg, scene_no, line_no);
             }
             ctx.push(Value::Int(0));
             Ok(true)
