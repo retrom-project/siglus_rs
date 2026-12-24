@@ -1557,8 +1557,22 @@ impl CommandContext {
         }
     }
     pub fn new(project_dir: PathBuf) -> Self {
+        let (decoded_gameexe, gameexe_notes) = tables::load_decoded_gameexe(&project_dir);
+        Self::new_with_gameexe(project_dir, decoded_gameexe, gameexe_notes)
+    }
+
+    pub(crate) fn new_with_gameexe(
+        project_dir: PathBuf,
+        decoded_gameexe: Option<tables::DecodedGameexe>,
+        gameexe_notes: Vec<String>,
+    ) -> Self {
         let mut unknown = unknown::UnknownOpRecorder::default();
-        let tables = tables::AssetTables::load(&project_dir, &mut unknown);
+        let tables = tables::AssetTables::load_with_gameexe(
+            &project_dir,
+            decoded_gameexe,
+            gameexe_notes,
+            &mut unknown,
+        );
         // All native entry points (including the desktop executable) must
         // recover/cache the PSB key before script execution can create a model.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1574,7 +1588,8 @@ impl CommandContext {
         let audio = AudioHub::new();
         let mut images = ImageManager::new(project_dir.clone());
         let solid_white = images.solid_rgba((255, 255, 255, 255));
-        let tonecurve = tonecurve::ToneCurveRuntime::new(&project_dir);
+        let tonecurve =
+            tonecurve::ToneCurveRuntime::new_with_gameexe(&project_dir, tables.gameexe.as_ref());
 
         let text_hook = game_fs::text_hook();
         let font_priority = text_hook.as_ref().is_some_and(|hook| hook.font_priority());
@@ -2445,9 +2460,9 @@ impl CommandContext {
         self.gfx = graphics::GfxRuntime::default();
         let layout_profile = self.font_cache.layout_profile();
         let font_priority = self.text_hook_font_priority();
-        self.ui = ui::UiRuntime::with_layout_profile(layout_profile);
+        let ui_font_cache = self.ui.take_font_cache();
+        self.ui = ui::UiRuntime::with_font_cache(layout_profile, ui_font_cache);
         self.ui.set_font_priority(font_priority);
-        self.font_cache = FontCache::with_layout_profile(layout_profile);
         self.font_cache.set_font_priority(font_priority);
         self.wait = wait::VmWait::default();
         self.stack.clear();
@@ -18076,6 +18091,19 @@ mod selbtn_continuous_frame_tests {
         assert!(ctx.needs_continuous_frame());
         ctx.globals.selbtn.capture_now_flag = false;
         assert!(!ctx.needs_continuous_frame());
+    }
+
+    #[test]
+    fn reset_for_scene_restart_preserves_loaded_font_cache() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.prepare_text_font();
+        let font_name = ctx.effective_font_name().to_string();
+        assert!(ctx.font_cache.is_current_for_project(&ctx.project_dir, &font_name));
+        ctx.reset_for_scene_restart();
+        assert!(
+            ctx.font_cache.is_current_for_project(&ctx.project_dir, &font_name),
+            "reset_for_scene_restart should retain loaded font_cache instead of re-parsing fonts"
+        );
     }
 }
 

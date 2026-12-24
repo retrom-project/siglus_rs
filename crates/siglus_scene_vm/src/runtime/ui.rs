@@ -549,11 +549,23 @@ pub struct UiRuntime {
 
 impl UiRuntime {
     pub(crate) fn with_layout_profile(profile: crate::text_layout::TextLayoutProfile) -> Self {
+        Self::with_font_cache(profile, FontCache::with_layout_profile(profile))
+    }
+
+    pub(crate) fn with_font_cache(
+        profile: crate::text_layout::TextLayoutProfile,
+        font_cache: FontCache,
+    ) -> Self {
         Self {
             layout_profile: profile,
-            font_cache: FontCache::with_layout_profile(profile),
+            font_cache,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn take_font_cache(&mut self) -> FontCache {
+        let profile = self.font_cache.layout_profile();
+        std::mem::replace(&mut self.font_cache, FontCache::with_layout_profile(profile))
     }
 
     pub fn set_font_priority(&mut self, enabled: bool) {

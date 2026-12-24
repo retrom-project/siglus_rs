@@ -336,7 +336,9 @@ fn load_haikei(
             name
         }
     });
-    let before = crate::screen::compose_scene(&mut machine.sys);
+    let transition = Transition::from_sel(values);
+    let animate = crate::modules::grp::should_animate_transition(machine, &transition);
+    let before = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
     let now = machine.sys.now();
     let mut image = None;
     machine.sys.gfx.hik = None;
@@ -369,8 +371,7 @@ fn load_haikei(
     if promote {
         gfx.promote_objects();
     }
-    let after = crate::screen::compose_scene(&mut machine.sys);
-    let transition = Transition::from_sel(values);
+    let after = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
     crate::modules::grp::start_transition(machine, transition, before, after);
     Ok(())
 }

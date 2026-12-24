@@ -414,12 +414,22 @@ fn write_mdl_string_candidate<W: Write>(
     Ok(units)
 }
 
+/// Target number of discriminating UTF-16 code units (`str_id > 0`) sampled
+/// before MDL string-codec detection stops scanning further scenes.
+/// 64K code units (~128 KiB of UTF-16 text) decisively distinguishes plain
+/// UTF-16 from per-string XOR-masked UTF-16 without decompressing every scene
+/// in a large `Scene.pck`.
+const MDL_SAMPLE_TARGET_UNITS: usize = 64 * 1024;
+
 fn detect_scene_string_codec_mdl(buf: &[u8], header: &PackScnHeader) -> Result<SceneStringCodec> {
     let scn_cnt = header.scn_data_cnt.max(header.scn_data_index_cnt).max(0) as usize;
     let idx_ofs = header.scn_data_index_list_ofs.max(0) as usize;
     let data_base = header.scn_data_list_ofs.max(0) as usize;
     let mut detector = MdlDetector::new();
     for scn_no in 0..scn_cnt {
+        if detector.has_enough_samples() {
+            break;
+        }
         let idx = CIndex::read(buf, idx_ofs + scn_no * 8)?;
         if idx.size <= 0 {
             continue;
@@ -444,22 +454,32 @@ struct MdlDetector {
     plain: DeflateEncoder<Vec<u8>>,
     xor: DeflateEncoder<Vec<u8>>,
     total_units: usize,
+    sampled_units: usize,
 }
 
 impl MdlDetector {
     fn new() -> Self {
         Self {
-            plain: DeflateEncoder::new(Vec::new(), Compression::best()),
-            xor: DeflateEncoder::new(Vec::new(), Compression::best()),
+            plain: DeflateEncoder::new(Vec::new(), Compression::fast()),
+            xor: DeflateEncoder::new(Vec::new(), Compression::fast()),
             total_units: 0,
+            sampled_units: 0,
         }
     }
 
+    fn has_enough_samples(&self) -> bool {
+        self.sampled_units >= MDL_SAMPLE_TARGET_UNITS
+    }
+
     fn feed(&mut self, scn_no: usize, chunk: &[u8]) -> Result<()> {
+        if self.has_enough_samples() {
+            return Ok(());
+        }
         let Self {
             plain,
             xor,
             total_units,
+            sampled_units,
         } = self;
         {
             let (string_index_ofs, string_count, string_list_ofs) =
@@ -483,16 +503,19 @@ impl MdlDetector {
             plain.write_all(&(scn_no as u32).to_le_bytes())?;
             xor.write_all(&(scn_no as u32).to_le_bytes())?;
             for str_id in 0..string_count {
+                if *sampled_units >= MDL_SAMPLE_TARGET_UNITS {
+                    break;
+                }
                 plain.write_all(&(str_id as u32).to_le_bytes())?;
                 xor.write_all(&(str_id as u32).to_le_bytes())?;
-                *total_units = total_units.saturating_add(write_mdl_string_candidate(
+                let units = write_mdl_string_candidate(
                     plain,
                     chunk,
                     string_index_ofs,
                     string_list_ofs,
                     str_id,
                     SceneStringCodec::Plain,
-                )?);
+                )?;
                 let _ = write_mdl_string_candidate(
                     xor,
                     chunk,
@@ -501,6 +524,10 @@ impl MdlDetector {
                     str_id,
                     SceneStringCodec::Xor,
                 )?;
+                *total_units = total_units.saturating_add(units);
+                if str_id > 0 {
+                    *sampled_units = sampled_units.saturating_add(units);
+                }
             }
         }
         Ok(())
@@ -511,6 +538,7 @@ impl MdlDetector {
             plain,
             xor,
             total_units,
+            ..
         } = self;
         if total_units == 0 {
             return Ok(SceneStringCodec::Xor);
@@ -912,12 +940,16 @@ impl ScenePck {
             StringEncryptionOverride::Xor => SceneStringCodec::Xor,
             StringEncryptionOverride::None => SceneStringCodec::Plain,
             StringEncryptionOverride::Mdl => {
-                // One decoded scene at a time.
+                // One decoded scene at a time, bounded by MDL_SAMPLE_TARGET_UNITS.
                 let mut detector = MdlDetector::new();
                 for scn_no in 0..scn_cnt {
-                    let chunk = pack.scn_data_slice(scn_no)?;
+                    if detector.has_enough_samples() {
+                        break;
+                    }
+                    let (owner, range) = pack.scn_data_shared(scn_no)?;
+                    let chunk = &owner[range];
                     if !chunk.is_empty() {
-                        detector.feed(scn_no, &chunk)?;
+                        detector.feed(scn_no, chunk)?;
                     }
                 }
                 detector.finish()?
@@ -1161,5 +1193,74 @@ mod scene_name_lookup_tests {
 
         assert_eq!(pck.find_scene_no("_RB_titlemenu"), Some(37));
         assert_eq!(pck.find_scene_no("_rb_titlemenu"), Some(37));
+    }
+
+    fn build_synthetic_scene_chunk(strings: &[&str], xor_encoded: bool) -> Vec<u8> {
+        let str_index_ofs: usize = 32;
+        let str_list_ofs: usize = str_index_ofs + strings.len() * 8;
+        let mut out = vec![0u8; str_list_ofs];
+        out[12..16].copy_from_slice(&(str_index_ofs as i32).to_le_bytes());
+        out[16..20].copy_from_slice(&(strings.len() as i32).to_le_bytes());
+        out[20..24].copy_from_slice(&(str_list_ofs as i32).to_le_bytes());
+        let mut cur_units: usize = 0;
+        for (str_id, s) in strings.iter().enumerate() {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let idx_pos = str_index_ofs + str_id * 8;
+            out[idx_pos..idx_pos + 4].copy_from_slice(&(cur_units as i32).to_le_bytes());
+            out[idx_pos + 4..idx_pos + 8].copy_from_slice(&(units.len() as i32).to_le_bytes());
+            let key = (28807u32).wrapping_mul(str_id as u32) as u16;
+            for w in units {
+                let encoded = if xor_encoded { w ^ key } else { w };
+                out.extend_from_slice(&encoded.to_le_bytes());
+            }
+            cur_units += s.encode_utf16().count();
+        }
+        out
+    }
+
+    #[test]
+    fn mdl_detector_distinguishes_plain_and_xor_and_bounds_sampling() {
+        let sample_strings = [
+            "系统初始化字符串零",
+            "星象馆的投影机今天也静静地运转着。",
+            "欢迎来到这个没有尽头的夏日星空。",
+            "“请坐吧，很快就要开始投影了。”",
+            "The planetarium projector hums softly in the dark.",
+        ];
+        let plain_chunk = build_synthetic_scene_chunk(&sample_strings, false);
+        let xor_chunk = build_synthetic_scene_chunk(&sample_strings, true);
+
+        let mut plain_det = MdlDetector::new();
+        plain_det.feed(0, &plain_chunk).unwrap();
+        assert_eq!(plain_det.finish().unwrap(), SceneStringCodec::Plain);
+
+        let mut xor_det = MdlDetector::new();
+        xor_det.feed(0, &xor_chunk).unwrap();
+        assert_eq!(xor_det.finish().unwrap(), SceneStringCodec::Xor);
+
+        // A giant str_id == 0 entry alone (key == 0) must not satisfy the
+        // discriminating sample budget before str_id >= 1 strings are observed.
+        let giant_id0 = "あ".repeat(MDL_SAMPLE_TARGET_UNITS + 64);
+        let only_id0 = build_synthetic_scene_chunk(&[&giant_id0], false);
+        let mut det = MdlDetector::new();
+        det.feed(0, &only_id0).unwrap();
+        assert!(!det.has_enough_samples());
+
+        // Once >= MDL_SAMPLE_TARGET_UNITS of str_id > 0 units are fed,
+        // has_enough_samples() becomes true and later scenes are skipped.
+        let big_line = "これは日本語の台詞サンプルです。".repeat(256);
+        let big_chunk = build_synthetic_scene_chunk(&["id0", &big_line, &big_line], false);
+        let mut bounded = MdlDetector::new();
+        for scn_no in 0..32 {
+            if bounded.has_enough_samples() {
+                break;
+            }
+            bounded.feed(scn_no, &big_chunk).unwrap();
+        }
+        assert!(bounded.has_enough_samples());
+        let units_before_extra = bounded.sampled_units;
+        bounded.feed(99, &xor_chunk).unwrap();
+        assert_eq!(bounded.sampled_units, units_before_extra);
+        assert_eq!(bounded.finish().unwrap(), SceneStringCodec::Plain);
     }
 }

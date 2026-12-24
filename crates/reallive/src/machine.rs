@@ -144,6 +144,9 @@ impl std::fmt::Debug for Machine {
 
 /// Instructions executed per [`Machine::run`] before yielding regardless.
 const INSTRUCTION_BUDGET: usize = 200_000;
+/// Smaller per-frame instruction cap while fast-forwarding so script loops
+/// without pauses or polls still yield frames cleanly.
+const FAST_FORWARD_INSTRUCTION_BUDGET: usize = 16_000;
 
 impl Machine {
     pub fn new(archive: Rc<Archive>, gameexe: Rc<Gameexe>, sys: System) -> Result<Self> {
@@ -507,9 +510,18 @@ impl Machine {
     pub fn run(&mut self) {
         self.yield_frame = false;
         self.frame_polls.clear();
+        let mut fast_forward_steps = 0usize;
+        let mut fast_forward_ops = 0usize;
         for _ in 0..INSTRUCTION_BUDGET {
             if self.halted || self.yield_frame {
                 return;
+            }
+            if self.sys.should_fast_forward() {
+                fast_forward_steps += 1;
+                if fast_forward_steps > FAST_FORWARD_INSTRUCTION_BUDGET {
+                    self.yield_frame = true;
+                    return;
+                }
             }
             let depth = self.stack.len();
             if self
@@ -524,8 +536,17 @@ impl Machine {
                     // cleared the call stack).
                     continue;
                 }
+                let fast_forwarding = self.sys.should_fast_forward();
+                let op_name = op.name();
                 match op.step(self) {
-                    Ok(true) => {}
+                    Ok(true) => {
+                        if fast_forwarding && op_name != "textout" {
+                            fast_forward_ops += 1;
+                            if fast_forward_ops >= 2 {
+                                self.yield_frame = true;
+                            }
+                        }
+                    }
                     Ok(false) => {
                         // Operations pushed while stepping stay above it.
                         self.long_ops.insert(slot, (started, op));

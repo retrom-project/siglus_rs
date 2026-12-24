@@ -768,7 +768,8 @@ impl LongOp for MultiMessageOp {
                 open_window(&mut machine.sys, entry.window);
             }
         }
-        if machine.sys.input.take_press(Button::Left) || machine.sys.should_fast_forward() {
+        let fast_forward = machine.sys.should_fast_forward();
+        if machine.sys.input.take_press(Button::Left) || fast_forward {
             self.instant = true;
         }
         let count = if self.instant {
@@ -794,6 +795,9 @@ impl LongOp for MultiMessageOp {
                 all_done = false;
             }
         }
+        if all_done && fast_forward {
+            machine.yield_frame = true;
+        }
         Ok(all_done)
     }
 
@@ -807,7 +811,10 @@ impl LongOp for MultiMessageOp {
 pub struct PauseOp {
     kind: PauseKind,
     start: u64,
-    skip_start: Option<u64>,
+    /// Whether this pause has already been rendered for at least one frame.
+    /// During Ctrl / skip-mode fast-forward, newly entered pauses yield once
+    /// before clearing so each page stays visible and the host renders every frame.
+    presented: bool,
 }
 
 impl PauseOp {
@@ -815,7 +822,8 @@ impl PauseOp {
         Self {
             kind,
             start: machine.sys.now(),
-            skip_start: None,
+            // `PageFull` is pushed by `TextoutOp` right as it yields a frame.
+            presented: matches!(kind, PauseKind::PageFull),
         }
     }
 }
@@ -878,14 +886,16 @@ impl LongOp for PauseOp {
             return Ok(false);
         }
         let sys = &mut machine.sys;
-        if sys.should_fast_forward() {
+        let fast_forward = sys.should_fast_forward()
+            || (sys.syscom.skip_mode && (sys.text.kidoku_read() || sys.settings.skip_unread));
+        if !done && fast_forward {
+            if !self.presented {
+                self.presented = true;
+                return Ok(false);
+            }
             done = true;
         }
-        // Skip mode fast-forwards through read text (or all text when skip_unread is on).
-        if sys.syscom.skip_mode && (sys.text.kidoku_read() || sys.settings.skip_unread) {
-            done = true;
-        }
-        if sys.settings.auto_mode {
+        if !done && sys.settings.auto_mode {
             let chars = sys.text.states[sys.text.active].chars_since_pause;
             let wait = sys.settings.auto_base_time + sys.settings.auto_char_time * chars;
             let voice_busy = sys.voice_playing();
@@ -893,10 +903,11 @@ impl LongOp for PauseOp {
                 done = true;
             }
         }
-        let _ = self.skip_start;
         if done {
             sys.text.waiting_since = None;
             finish_pause(sys, self.kind);
+        } else {
+            self.presented = true;
         }
         Ok(done)
     }

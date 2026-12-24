@@ -16,7 +16,8 @@ use crate::runtime::{self, FramebufferGame, GameKey, PointerButton};
 
 // Keep SiglusEngine Retrom wasm-bindgen exports linked into the unified cdylib.
 pub use siglus_scene_vm::retrom_host::{
-    RetromGame, RetromRenderer, retrom_clear_text_hook, retrom_resource_key, retrom_set_text_hook,
+    RetromGame, RetromRenderer, retrom_clear_text_hook, retrom_resource_key,
+    retrom_set_language_code, retrom_set_text_hook,
 };
 pub use siglus_scene_vm::wasm_vfs::siglus_wasm_vfs_read_len;
 

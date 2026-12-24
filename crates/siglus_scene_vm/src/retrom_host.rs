@@ -3,7 +3,10 @@ use crate::host::{SiglusHost, SiglusHostConfig};
 use crate::render::Renderer;
 use crate::runtime::input::VmMouseButton;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use wasm_bindgen::prelude::*;
+
+static RETROM_LANGUAGE_CODE: Mutex<Option<String>> = Mutex::new(None);
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&format!("{error:#}"))
@@ -38,7 +41,11 @@ impl RetromGame {
     /// Kept on one Wasm stack so JSPI can suspend a synchronous filesystem read.
     pub fn create(prepared: RetromRenderer) -> Result<RetromGame, JsValue> {
         let RetromRenderer { renderer, canvas } = prepared;
-        let config = SiglusHostConfig::new(PathBuf::from("."));
+        let mut config = SiglusHostConfig::new(PathBuf::from("."));
+        config.language_code = RETROM_LANGUAGE_CODE
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
         let mut host = SiglusHost::new_with_renderer_sync(config, renderer).map_err(js_error)?;
         let (width, height) = host.logical_size();
         canvas.set_width(width);
@@ -141,6 +148,16 @@ pub fn retrom_set_text_hook(bytes: &[u8]) -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn retrom_clear_text_hook() {
     game_fs::clear_text_hook();
+}
+
+/// Configure or clear the `SYSTEM.GET_LANGUAGE()` override before game creation.
+/// Passing `None` (JS `null`/`undefined`) or an empty string restores the `"JP"` default.
+#[wasm_bindgen]
+pub fn retrom_set_language_code(code: Option<String>) {
+    let normalized = code.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Ok(mut slot) = RETROM_LANGUAGE_CODE.lock() {
+        *slot = normalized;
+    }
 }
 
 /// Recover from the original pair before installing a translated resource view.

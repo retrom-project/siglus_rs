@@ -1,6 +1,39 @@
 import {SiglusSaveStore} from "../wasm/siglus_save_store.js";
 import {projectView, resolveOverlayFont} from "./project.mjs";
 
+const KEY_CACHE_DB = "retrom-siglus-key-cache";
+const KEY_CACHE_STORE = "keys";
+const KEY_CACHE_VERSION = 1;
+const KEY_WORKER_MSG = "retrom-resource-key";
+
+const isDedicatedWorker = typeof WorkerGlobalScope !== "undefined"
+  && typeof self !== "undefined"
+  && self instanceof WorkerGlobalScope;
+
+if (isDedicatedWorker) {
+  self.addEventListener("message", async event => {
+    const data = event?.data;
+    if (!data || data.type !== KEY_WORKER_MSG) return;
+    const {id, wasmURL, gameexe, scenepck} = data;
+    let stage = "init";
+    try {
+      const {default: init, retrom_resource_key} = await import("./pkg/siglus_scene_vm.js");
+      await init({module_or_path: wasmURL});
+      stage = "recover";
+      const config = retrom_resource_key(gameexe, scenepck);
+      self.postMessage({type: KEY_WORKER_MSG, id, ok: true, config});
+    } catch (error) {
+      self.postMessage({
+        type: KEY_WORKER_MSG,
+        id,
+        ok: false,
+        stage,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+}
+
 export const abi = "siglus-host-v1";
 export async function create(options) {
   const {canvas, files, language, identity, restore, onFailure, onExit} = options;
@@ -13,7 +46,7 @@ export async function create(options) {
   let lastFrameAt = null;
   const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
   const audio = audioContexts();
-  let game, store;
+  let game, store, cancelKeyWorker = null;
   let tail = Promise.resolve(), closing;
   const serial = operation => {
     const result = tail.then(operation); tail = result.catch(() => {}); return result;
@@ -35,6 +68,7 @@ export async function create(options) {
   const close = () => {
     if (closing) return closing;
     stopped = true; cancelAnimationFrame(request);
+    try {cancelKeyWorker?.();} catch {} finally {cancelKeyWorker = null;}
     for (const release of releases) release();
     return closing = serial(async () => {
       try {await releaseInput(); await game?.persist(); await store?.close();}
@@ -57,6 +91,7 @@ export async function create(options) {
       retrom_resource_key,
       retrom_set_text_hook,
       retrom_clear_text_hook,
+      retrom_set_language_code,
       launcherAddFont,
       launcherClearFonts,
     } = await import("./pkg/siglus_scene_vm.js");
@@ -75,6 +110,7 @@ export async function create(options) {
       }
       retrom_set_text_hook(hookBytes);
     }
+    retrom_set_language_code?.(isSiglus && language === "chs" ? "zh" : null);
     const overlayRoots = Array.isArray(options.overlayRoots)
       ? options.overlayRoots.filter(root => typeof root === "string" && root.trim().length > 0)
       : [];
@@ -93,7 +129,32 @@ export async function create(options) {
         "SceneDE.pck", "SceneES.pck", "SceneFR.pck", "SceneID.pck",
       ].find(name => view.exists(name));
       if (gameexeDat && scenePck) {
-        config = retrom_resource_key(await view.original(gameexeDat), await view.original(scenePck));
+        const [gameexeBytes, scenePckBytes] = await Promise.all([
+          view.original(gameexeDat),
+          view.original(scenePck),
+        ]);
+        if (stopped) throw new Error("SIGLUS_ABORTED");
+        if (!resourcesNeedExeKey(gameexeBytes, scenePckBytes)) {
+          config = retrom_resource_key(gameexeBytes, scenePckBytes);
+        } else {
+          const cacheId = await computeResourceKeyCacheId(gameexeBytes, scenePckBytes);
+          const cached = await readCachedResourceKey(cacheId);
+          if (cached !== null) {
+            config = cached;
+          } else {
+            const workerResult = await recoverResourceKeyViaWorker(
+              options.wasmURL,
+              gameexeBytes,
+              scenePckBytes,
+              cancel => {cancelKeyWorker = cancel;},
+            );
+            if (stopped) throw new Error("SIGLUS_ABORTED");
+            config = workerResult.status === "ok"
+              ? workerResult.config
+              : retrom_resource_key(gameexeBytes, scenePckBytes);
+            await writeCachedResourceKey(cacheId, config);
+          }
+        }
       }
       view.set("key.toml", new TextEncoder().encode(config));
     }
@@ -166,7 +227,19 @@ export async function create(options) {
       };
     }
     canvas.width = game.width(); canvas.height = game.height();
+    const reconcileModifiers = event => {
+      const eventCode = event.type === "keydown" || event.type === "keyup" ? keyCode(event.code) : null;
+      if (typeof event.ctrlKey === "boolean" && !event.ctrlKey && pressed.has(17) && !(event.type === "keydown" && eventCode === 17)) {
+        pressed.delete(17);
+        input(() => game.key(17, false));
+      }
+      if (typeof event.shiftKey === "boolean" && !event.shiftKey && pressed.has(16) && !(event.type === "keydown" && eventCode === 16)) {
+        pressed.delete(16);
+        input(() => game.key(16, false));
+      }
+    };
     const move = event => {
+      reconcileModifiers(event);
       const rect = canvas.getBoundingClientRect();
       position = {x: (event.clientX - rect.left) * canvas.width / Math.max(1, rect.width),
         y: (event.clientY - rect.top) * canvas.height / Math.max(1, rect.height)};
@@ -185,16 +258,31 @@ export async function create(options) {
       move(event); event.preventDefault();
     });
     listen(canvas, "contextmenu", event => event.preventDefault());
-    listen(canvas, "wheel", event => {const delta = Math.sign(event.deltaY); input(() => game.wheel(delta)); event.preventDefault();}, {passive: false});
+    listen(canvas, "wheel", event => {
+      reconcileModifiers(event);
+      const delta = Math.sign(event.deltaY);
+      input(() => game.wheel(delta));
+      event.preventDefault();
+    }, {passive: false});
     const key = event => {
       if (paused || stopped || event.isComposing) return;
+      reconcileModifiers(event);
       const code = keyCode(event.code);
       const down = event.type === "keydown", text = event.key;
+      if (down && event.repeat && code !== null && pressed.has(code)) {
+        event.preventDefault();
+        return;
+      }
       if (code !== null) {input(() => game.key(code, down)); if (down) pressed.add(code); else pressed.delete(code); event.preventDefault();}
       if (down && text.length === 1 && !event.ctrlKey && !event.metaKey) input(() => game.text(text));
       if (event.type === "keydown") void audio.resume().catch(onFailure);
     };
     listen(window, "keydown", key); listen(window, "keyup", key); listen(window, "blur", () => input(releaseInput));
+    if (typeof document !== "undefined") {
+      listen(document, "visibilitychange", () => {
+        if (document.hidden) input(releaseInput);
+      });
+    }
     const stepDelta = () => {
       if (isSiglus) return 16;
       const now = nowMs();
@@ -278,4 +366,162 @@ function audioContexts() {
   }};
 }
 
-globalThis.retromSiglus = {abi, create};
+function resourcesNeedExeKey(gameexe, scenepck) {
+  if (!(gameexe instanceof Uint8Array) || !(scenepck instanceof Uint8Array)) return false;
+  if (gameexe.byteLength < 8 || scenepck.byteLength < 88) return false;
+  const gView = new DataView(gameexe.buffer, gameexe.byteOffset, gameexe.byteLength);
+  const sView = new DataView(scenepck.buffer, scenepck.byteOffset, scenepck.byteLength);
+  return gView.getUint32(4, true) !== 0 || sView.getUint32(84, true) !== 0;
+}
+
+async function computeResourceKeyCacheId(gameexe, scenepck) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") return null;
+  try {
+    const payload = new Uint8Array(8 + gameexe.byteLength + scenepck.byteLength);
+    const header = new DataView(payload.buffer);
+    header.setUint32(0, gameexe.byteLength, true);
+    header.setUint32(4, scenepck.byteLength, true);
+    payload.set(gameexe, 8);
+    payload.set(scenepck, 8 + gameexe.byteLength);
+    const digest = new Uint8Array(await subtle.digest("SHA-256", payload));
+    let hex = "v1:";
+    for (let i = 0; i < digest.length; i++) hex += digest[i].toString(16).padStart(2, "0");
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
+function openKeyCacheDb() {
+  const idb = globalThis.indexedDB;
+  if (!idb || typeof idb.open !== "function") return Promise.resolve(null);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = value => {if (!settled) {settled = true; resolve(value);}};
+    try {
+      const req = idb.open(KEY_CACHE_DB, KEY_CACHE_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(KEY_CACHE_STORE)) db.createObjectStore(KEY_CACHE_STORE);
+      };
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function readCachedResourceKey(cacheId) {
+  if (!cacheId) return null;
+  const db = await openKeyCacheDb();
+  if (!db) return null;
+  try {
+    return await new Promise(resolve => {
+      try {
+        const tx = db.transaction(KEY_CACHE_STORE, "readonly");
+        const req = tx.objectStore(KEY_CACHE_STORE).get(cacheId);
+        req.onsuccess = () => {
+          const value = req.result;
+          resolve(typeof value === "string" && value.includes("override_string_encryption") ? value : null);
+        };
+        req.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } finally {
+    try {db.close();} catch {}
+  }
+}
+
+async function writeCachedResourceKey(cacheId, config) {
+  if (!cacheId || typeof config !== "string") return;
+  const db = await openKeyCacheDb();
+  if (!db) return;
+  try {
+    await new Promise(resolve => {
+      try {
+        const tx = db.transaction(KEY_CACHE_STORE, "readwrite");
+        tx.objectStore(KEY_CACHE_STORE).put(config, cacheId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    try {db.close();} catch {}
+  }
+}
+
+function resolveAbsoluteUrl(url) {
+  if (typeof url !== "string" || !url) return null;
+  if (/^(?:blob|https?|data):/i.test(url)) return url;
+  try {
+    if (typeof URL === "function" && typeof location !== "undefined" && location?.href) {
+      return new URL(url, location.href).href;
+    }
+  } catch {}
+  return url;
+}
+
+function recoverResourceKeyViaWorker(wasmURL, gameexe, scenepck, setCancel) {
+  const WorkerCtor = globalThis.Worker;
+  const rawModuleUrl = import.meta.url;
+  const moduleUrl = typeof rawModuleUrl === "string" && rawModuleUrl.length > 0 ? rawModuleUrl : null;
+  const resolvedWasmURL = resolveAbsoluteUrl(wasmURL);
+  if (typeof WorkerCtor !== "function" || !moduleUrl || !resolvedWasmURL) {
+    return Promise.resolve({status: "fallback"});
+  }
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      worker = new WorkerCtor(moduleUrl, {type: "module"});
+    } catch {
+      resolve({status: "fallback"});
+      return;
+    }
+    const id = 1;
+    let settled = false;
+    const cleanup = () => {
+      setCancel(null);
+      try {worker.terminate();} catch {}
+    };
+    const finish = fn => value => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+    setCancel(() => finish(reject)(new Error("SIGLUS_ABORTED")));
+    const onMessage = event => {
+      const data = event?.data;
+      if (!data || data.type !== KEY_WORKER_MSG || data.id !== id) return;
+      if (data.ok && typeof data.config === "string") {
+        finish(resolve)({status: "ok", config: data.config});
+      } else if (data.stage === "recover") {
+        finish(reject)(new Error(data.error || "SIGLUS_KEY_RECOVERY_FAILED"));
+      } else {
+        finish(resolve)({status: "fallback"});
+      }
+    };
+    const onError = () => finish(resolve)({status: "fallback"});
+    worker.addEventListener?.("message", onMessage);
+    worker.addEventListener?.("error", onError);
+    worker.addEventListener?.("messageerror", onError);
+    try {
+      worker.postMessage({type: KEY_WORKER_MSG, id, wasmURL: resolvedWasmURL, gameexe, scenepck});
+    } catch {
+      finish(resolve)({status: "fallback"});
+    }
+  });
+}
+
+if (!isDedicatedWorker) {
+  globalThis.retromSiglus = {abi, create};
+}

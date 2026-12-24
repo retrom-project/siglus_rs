@@ -15468,30 +15468,7 @@ fn dispatch_mwnd_item_op(
                 .and_then(|v| v.as_str())
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()))
                 .unwrap_or("");
-            let msg = ctx.translate_hook_text(msg);
-            let msg = msg.as_ref();
-            let overflow = if msg.is_empty() {
-                String::new()
-            } else {
-                let overflow = mwnd_append_styled_text(ctx, m, msg);
-                let accepted_len = msg.len().saturating_sub(overflow.len());
-                let accepted = &msg[..accepted_len];
-                if !accepted.is_empty() {
-                    syscom::append_current_save_message(ctx, accepted);
-                    m.msg_text.push_str(accepted);
-                    start_mwnd_auto_message(ctx, m);
-                    ctx.ui.append_message(accepted);
-                    msgbk_add_text(ctx, accepted);
-                    m.text_dirty = true;
-                    wait_after_mwnd_print_if_needed(ctx, m);
-                }
-                overflow
-            };
-            if prop_access::ret_form_is_string_opt(ret_form) {
-                ctx.stack.push(Value::Str(overflow));
-            } else {
-                push_ok(ctx, ret_form);
-            }
+            apply_mwnd_add_msg(ctx, m, msg, ret_form);
             true
         }
         MwndOpKind::AddMsgCheck => {
@@ -16539,5 +16516,76 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             }
             Ok(true)
         }
+    }
+}
+
+fn apply_mwnd_add_msg(
+    ctx: &mut CommandContext,
+    m: &mut MwndState,
+    raw_msg: &str,
+    ret_form: Option<i64>,
+) {
+    let msg = ctx.expand_and_translate_text(raw_msg);
+    let msg = msg.as_str();
+    let overflow = if msg.is_empty() {
+        String::new()
+    } else {
+        let overflow = mwnd_append_styled_text(ctx, m, msg);
+        let accepted_len = msg.len().saturating_sub(overflow.len());
+        let accepted = &msg[..accepted_len];
+        if !accepted.is_empty() {
+            syscom::append_current_save_message(ctx, accepted);
+            m.msg_text.push_str(accepted);
+            start_mwnd_auto_message(ctx, m);
+            ctx.ui.append_message(accepted);
+            msgbk_add_text(ctx, accepted);
+            m.text_dirty = true;
+            wait_after_mwnd_print_if_needed(ctx, m);
+        }
+        overflow
+    };
+    if prop_access::ret_form_is_string_opt(ret_form) {
+        ctx.stack.push(Value::Str(overflow));
+    } else {
+        push_ok(ctx, ret_form);
+    }
+}
+
+#[cfg(test)]
+mod add_msg_hook_tests {
+    use super::*;
+
+    fn encode_rtxtthk1(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RTXTTHK1");
+        out.extend_from_slice(&1u32.to_le_bytes()); // version
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&0u32.to_le_bytes()); // speakers count
+        out.extend_from_slice(&0u32.to_le_bytes()); // by_id count
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes()); // by_text count
+        for (src, dst) in entries {
+            out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            out.extend_from_slice(src.as_bytes());
+            out.extend_from_slice(&(dst.len() as u32).to_le_bytes());
+            out.extend_from_slice(dst.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn mwnd_add_msg_expands_name_flags_and_applies_text_hook() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals
+            .str_lists
+            .entry(crate::runtime::forms::codes::ELM_GLOBAL_NAMAE_GLOBAL as u32)
+            .or_insert_with(|| vec![String::new(); 32])[0] = "太郎".to_string();
+        let hook_bytes = encode_rtxtthk1(&[("こんにちは、＊Ａ！", "你好，＊Ａ！")]);
+        ctx.text_hook = Some(std::sync::Arc::new(
+            game_fs::text_hook::TextHook::parse(&hook_bytes).unwrap(),
+        ));
+        let mut mwnd = MwndState::default();
+        mwnd.open = true;
+        apply_mwnd_add_msg(&mut ctx, &mut mwnd, "こんにちは、＊Ａ！", None);
+        assert_eq!(mwnd.msg_text, "你好，太郎！");
     }
 }

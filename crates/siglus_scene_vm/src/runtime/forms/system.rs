@@ -517,3 +517,46 @@ fn write_debug_log(project_dir: &Path, msg: &str, scene_name: Option<&str>, line
         }
     }
 }
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+    use crate::runtime::{CommandContext, Value, VmCallMeta};
+
+    #[test]
+    fn get_language_returns_default_and_host_override() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        let form_u32 = ctx.ids.form_global_system;
+        let form = form_u32 as i32;
+
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![form, crate::runtime::constants::SYSTEM_GET_LANGUAGE],
+            al_id: 0,
+            ret_form: 0,
+        });
+        assert!(dispatch(&mut ctx, form_u32, &[]).unwrap());
+        let expected_default =
+            std::env::var("SIGLUS_LANGUAGE").unwrap_or_else(|_| "JP".to_string());
+        assert_eq!(
+            ctx.stack.pop().and_then(|v| v.as_str().map(str::to_string)),
+            Some(expected_default)
+        );
+
+        ctx.globals.system.language_code = "zh".to_string();
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![form, crate::runtime::constants::SYSTEM_GET_LANGUAGE],
+            al_id: 0,
+            ret_form: 0,
+        });
+        assert!(dispatch(&mut ctx, form_u32, &[]).unwrap());
+        assert_eq!(
+            ctx.stack.pop().and_then(|v| v.as_str().map(str::to_string)),
+            Some("zh".to_string())
+        );
+
+        let mut host_cfg = crate::host::SiglusHostConfig::new(std::path::PathBuf::from("."));
+        assert_eq!(host_cfg.language_code, None);
+        host_cfg.language_code = Some("zh".to_string());
+        assert_eq!(host_cfg.language_code.as_deref(), Some("zh"));
+    }
+}

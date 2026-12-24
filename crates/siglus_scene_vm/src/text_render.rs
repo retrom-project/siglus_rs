@@ -17,6 +17,23 @@ static MISSING_CONFIGURED_FONTS_LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceL
 // Share one embedded font allocation between game text and desktop dialogs.
 pub(crate) static DEFAULT_FONT_BYTES: &[u8] = include_bytes!(env!("SIGLUS_DEFAULT_FONT_PATH"));
 
+fn embedded_default_font_arc() -> Option<FontArc> {
+    static CACHED: OnceLock<Option<FontArc>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let bytes = embedded_font::EMBEDDED_DEFAULT_FONT?;
+            // Parsed in place once per process: the font lives in the
+            // executable, so sharing the FontArc avoids re-parsing the
+            // variable font tables on every FontCache/session init.
+            let mut font = FontRef::try_from_slice(bytes).ok()?;
+            // Variable fallback fonts can default to their thinnest face.
+            // Use regular weight; static fonts ignore the absent axis.
+            let _ = font.set_variation(b"wght", 400.0);
+            Some(FontArc::from(font))
+        })
+        .clone()
+}
+
 fn log_missing_configured_font_once(requested_name: &str, fallback: Option<&Path>) {
     let key = normalize_font_name_for_match(requested_name.trim_start_matches('@'));
     if key.is_empty() {
@@ -359,12 +376,9 @@ impl FontCache {
     fn fallback_files(&self) -> &[FallbackFontFile] {
         self.fallback_files.get_or_init(|| {
             let embedded_entry = || {
-                FontRef::try_from_slice(DEFAULT_FONT_BYTES).ok().map(|mut font| {
-                    let _ = font.set_variation(b"wght", 400.0);
-                    FallbackFontFile {
-                        path: PathBuf::from("embedded:default-font"),
-                        faces: OnceLock::from(vec![FontArc::from(font)]),
-                    }
+                embedded_default_font_arc().map(|font| FallbackFontFile {
+                    path: PathBuf::from("embedded:default-font"),
+                    faces: OnceLock::from(vec![font]),
                 })
             };
             let mut paths = Vec::new();
@@ -639,25 +653,15 @@ impl FontCache {
         if self.font.is_some() {
             return true;
         }
-        let Some(bytes) = embedded_font::EMBEDDED_DEFAULT_FONT else {
+        let Some(font) = embedded_default_font_arc() else {
             return false;
         };
-        // Parsed in place: the font lives in the executable, so it costs no
-        // heap (a copy was 7.5 MiB, repeated on every font switch).
-        match FontRef::try_from_slice(bytes) {
-            Ok(mut font) => {
-                // Variable fallback fonts can default to their thinnest face.
-                // Use regular weight; static fonts ignore the absent axis.
-                let _ = font.set_variation(b"wght", 400.0);
-                self.font = Some(FontArc::from(font));
-                let source =
-                    embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap_or("embedded:default-font");
-                self.loaded_from = Some(PathBuf::from(source));
-                self.loaded_face_index = 0;
-                true
-            }
-            Err(_) => false,
-        }
+        self.font = Some(font);
+        let source =
+            embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap_or("embedded:default-font");
+        self.loaded_from = Some(PathBuf::from(source));
+        self.loaded_face_index = 0;
+        true
     }
 
     pub fn render_text(

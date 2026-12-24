@@ -145,7 +145,10 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
             machine.push_long_op(Box::new(wait));
         }
         // DBLCLKCLEAR / DBLCLKCHECK(_LEFT/_RIGHT)(x, y, clicked)
-        134 => machine.sys.input.double_clicks = [None, None],
+        134 => {
+            machine.sys.input.double_clicks = [None, None];
+            machine.clear_frame_polls();
+        }
         135..=137 => {
             let clicks = std::mem::take(&mut machine.sys.input.double_clicks);
             let value = |click: Option<(i32, i32)>| match click {
@@ -162,11 +165,21 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
             };
             machine.store = i32::from(values.iter().skip(2).step_by(3).any(|&c| c != 0));
             write_ints(machine, command, 0, &values)?;
+            machine.note_frame_poll(i32::from(opcode));
         }
         // MOUSEWHEELCLEAR / MOUSEWHEELCHECK (-1 up, 1 down) / ..CNT
-        139 => machine.sys.input.wheel = 0,
-        140 => machine.store = machine.sys.input.wheel.signum(),
-        141 => machine.store = machine.sys.input.wheel,
+        139 => {
+            machine.sys.input.wheel = 0;
+            machine.clear_frame_polls();
+        }
+        140 => {
+            machine.store = machine.sys.input.wheel.signum();
+            machine.note_frame_poll(i32::from(opcode));
+        }
+        141 => {
+            machine.store = machine.sys.input.wheel;
+            machine.note_frame_poll(i32::from(opcode));
+        }
         // SET_MOUSEAREA / CLR_MOUSEAREA: the pointer is confined there.
         160 => {
             let v = machine.int_params_from(command, 0)?;

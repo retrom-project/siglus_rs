@@ -195,7 +195,8 @@ fn open_onto_screen(
     if machine.sys.grp_closes_windows {
         close_text_windows(machine);
     }
-    let before = crate::screen::compose_scene(&mut machine.sys);
+    let animate = should_animate_transition(machine, &display.transition);
+    let before = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
     let gfx = &mut machine.sys.gfx;
     if let Some(image) = image {
         let dc0 = gfx.dc(0)?;
@@ -235,7 +236,7 @@ fn open_onto_screen(
     if promote {
         gfx.promote_objects();
     }
-    let after = crate::screen::compose_scene(&mut machine.sys);
+    let after = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
     start_transition(machine, display.transition, before, after);
     Ok(())
 }
@@ -248,19 +249,38 @@ fn close_text_windows(machine: &mut Machine) {
     }
 }
 
+/// Whether `transition` will actually animate rather than snap immediately.
+/// Skipping `compose_scene` on instant or fast-forwarded transitions avoids
+/// two redundant full-frame software compositions per scene change.
+pub fn should_animate_transition(machine: &Machine, transition: &Transition) -> bool {
+    transition.time > 0
+        && transition.style != 1
+        && !machine.sys.should_fast_forward()
+        && !machine.sys.settings.skip_animations
+}
+
 pub fn start_transition(
     machine: &mut Machine,
     transition: Transition,
-    before: Surface,
-    after: Surface,
+    before: Option<Surface>,
+    after: Option<Surface>,
 ) {
-    if transition.time > 0 && transition.style != 1 {
-        if machine.sys.wipe_closes_windows {
-            close_text_windows(machine);
-        }
-        let op = TransitionOp::new(machine, transition, before, after);
-        machine.push_long_op(Box::new(op));
+    if transition.time <= 0 || transition.style == 1 {
+        return;
     }
+    if machine.sys.wipe_closes_windows {
+        close_text_windows(machine);
+    }
+    if machine.sys.should_fast_forward() || machine.sys.settings.skip_animations {
+        machine.sys.gfx.transition_frame = None;
+        machine.sys.gfx.dirty = true;
+        machine.yield_frame = true;
+        return;
+    }
+    let before = before.unwrap_or_else(|| crate::screen::compose_scene(&mut machine.sys));
+    let after = after.unwrap_or_else(|| crate::screen::compose_scene(&mut machine.sys));
+    let op = TransitionOp::new(machine, transition, before, after);
+    machine.push_long_op(Box::new(op));
 }
 
 /// Applies `grpMulti` compositors (specials) starting at `at` to DC 1.
@@ -554,7 +574,14 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         // grpMulti(filename | dc, effect..., compositors...)
         75 | 77 => {
             let plain = leading_plain(command);
-            let before = crate::screen::compose_scene(&mut machine.sys);
+            // The effect part is everything between the source and the
+            // compositors.
+            let mut display = read_display(machine, &args, 1, plain.min(n))?;
+            if let Some(time) = time_override {
+                display.transition.time = time;
+            }
+            let animate = should_animate_transition(machine, &display.transition);
+            let before = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
             let base = if opcode == 75 {
                 let name = args.str(machine, 0)?;
                 if name != "???" {
@@ -565,12 +592,6 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 let dc = args.int(machine, 0)?;
                 (*machine.sys.gfx.dc(dc)?).clone()
             };
-            // The effect part is everything between the source and the
-            // compositors.
-            let mut display = read_display(machine, &args, 1, plain.min(n))?;
-            if let Some(time) = time_override {
-                display.transition.time = time;
-            }
             {
                 let dc1 = machine.sys.gfx.dc_mut(1)?;
                 let rect = dc1.rect();
@@ -601,7 +622,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 None,
             );
             gfx.promote_objects();
-            let after = crate::screen::compose_scene(&mut machine.sys);
+            let after = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
             start_transition(machine, display.transition, before, after);
             push_stack(machine, "grpMulti");
         }
@@ -785,16 +806,17 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         // grpFade(...)
         403 => {
             let (rect, colour, time) = read_fade(machine, &args)?;
-            let before = crate::screen::compose_scene(&mut machine.sys);
-            let surface = machine.sys.gfx.dc_mut(0)?;
-            let rect = rect.unwrap_or(surface.rect());
-            surface.fill(rect, colour, 255);
-            let after = crate::screen::compose_scene(&mut machine.sys);
             let transition = Transition {
                 time,
                 opacity: 255,
                 ..Transition::default()
             };
+            let animate = should_animate_transition(machine, &transition);
+            let before = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
+            let surface = machine.sys.gfx.dc_mut(0)?;
+            let rect = rect.unwrap_or(surface.rect());
+            surface.fill(rect, colour, 255);
+            let after = animate.then(|| crate::screen::compose_scene(&mut machine.sys));
             start_transition(machine, transition, before, after);
         }
         // grpFlash(r, g, b[, time]) / (area, r, g, b[, time])

@@ -371,12 +371,16 @@ struct ShowBackground;
 
 impl crate::machine::LongOp for ShowBackground {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
+        let fast_forward = machine.sys.should_fast_forward();
         let input = &mut machine.sys.input;
         let done = input.take_click().is_some()
             || input.take_key(crate::input::Key::Enter)
             || input.take_key(crate::input::Key::Space)
-            || machine.sys.should_fast_forward();
+            || fast_forward;
         machine.sys.text.hidden_temporarily = !done;
+        if fast_forward {
+            machine.yield_frame = true;
+        }
         Ok(done)
     }
 

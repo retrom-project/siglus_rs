@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use siglus_assets::gameexe::{GameexeConfig, GameexeDecodeOptions, decode_gameexe_dat_bytes};
+use siglus_assets::gameexe::GameexeConfig;
 use siglus_assets::scene_pck::{ScenePck, ScenePckDecodeOptions};
 
 use crate::render::Renderer;
@@ -62,6 +62,7 @@ pub struct SiglusHostConfig {
     pub scene_id: Option<usize>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub language_code: Option<String>,
 }
 
 impl SiglusHostConfig {
@@ -72,6 +73,7 @@ impl SiglusHostConfig {
             scene_id: None,
             width: None,
             height: None,
+            language_code: None,
         }
     }
 }
@@ -214,14 +216,11 @@ fn find_scene_pck_for_host(project_dir: &Path) -> Result<PathBuf> {
     crate::resource::find_scene_pck_path(project_dir)
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn load_key_toml_config(
     project_dir: &Path,
 ) -> Result<Option<siglus_assets::key_toml::KeyTomlConfig>> {
     crate::resource::load_project_key_toml(project_dir)
-}
-
-fn load_gameexe_decode_options(project_dir: &Path) -> Result<GameexeDecodeOptions> {
-    crate::resource::load_gameexe_decode_options(project_dir)
 }
 
 fn load_scene_pck_decode_options(project_dir: &Path) -> Result<ScenePckDecodeOptions> {
@@ -277,11 +276,16 @@ impl SiglusHost {
             game_network::fs::user_root(config.project_dir.as_path())?.ok_or_else(||anyhow::anyhow!("network runtime requires an explicit local user root"))?;
         }
 
+        switch_startup_marker!(b"siglus_switch: host gameexe-load begin\n\0");
+        let (decoded_gameexe, gameexe_notes) =
+            crate::runtime::tables::load_decoded_gameexe(&config.project_dir);
+        switch_startup_marker!(b"siglus_switch: host gameexe-load complete\n\0");
         switch_startup_marker!(b"siglus_switch: host initial-size begin\n\0");
-        let initial_size = Self::resolve_initial_size(&config);
+        let initial_size =
+            Self::resolve_initial_size(&config, decoded_gameexe.as_ref().map(|g| &g.cfg));
         switch_startup_marker!(b"siglus_switch: host initial-size complete\n\0");
         switch_startup_marker!(b"siglus_switch: host boot-config begin\n\0");
-        let boot = Self::resolve_boot_config(&config);
+        let boot = Self::resolve_boot_config(&config, decoded_gameexe.as_ref().map(|g| &g.cfg));
         switch_startup_marker!(b"siglus_switch: host boot-config complete\n\0");
         let mut flow = ProcFlow::default();
         flow.push(ProcType::Script, 0);
@@ -289,7 +293,7 @@ impl SiglusHost {
         let chihaya_display_adapter_name = renderer.adapter_name();
         let renderer = Rc::new(RefCell::new(renderer));
         switch_startup_marker!(b"siglus_switch: host vm-init begin\n\0");
-        let mut vm = Self::init_vm(&config, &boot, initial_size)?;
+        let mut vm = Self::init_vm(&config, &boot, initial_size, decoded_gameexe, gameexe_notes)?;
         switch_startup_marker!(b"siglus_switch: host vm-init complete\n\0");
         vm.ctx.globals.system.chihaya_display_adapter_name = chihaya_display_adapter_name;
         let capture_backend: FrameCaptureBackendRef = renderer.clone();
@@ -639,11 +643,8 @@ impl SiglusHost {
         &mut self.vm
     }
 
-    fn resolve_initial_size(config: &SiglusHostConfig) -> (u32, u32) {
-        let cfg_size = Self::try_load_gameexe(&config.project_dir)
-            .as_ref()
-            .and_then(Self::gameexe_screen_size)
-            .unwrap_or((1280, 720));
+    fn resolve_initial_size(config: &SiglusHostConfig, cfg: Option<&GameexeConfig>) -> (u32, u32) {
+        let cfg_size = cfg.and_then(Self::gameexe_screen_size).unwrap_or((1280, 720));
         (
             config.width.unwrap_or(cfg_size.0),
             config.height.unwrap_or(cfg_size.1),
@@ -673,16 +674,13 @@ impl SiglusHost {
         Some((scene, z))
     }
 
-    fn resolve_boot_config(config: &SiglusHostConfig) -> BootConfig {
-        let cfg = Self::try_load_gameexe(&config.project_dir);
+    fn resolve_boot_config(config: &SiglusHostConfig, cfg: Option<&GameexeConfig>) -> BootConfig {
         let (default_start, default_start_z) = cfg
-            .as_ref()
             .and_then(|cfg| Self::gameexe_scene_entry(cfg, "START_SCENE"))
             .unwrap_or_else(|| ("_start".to_string(), 0));
         // C_tnm_ini::C_tnm_ini() defaults MENU_SCENE to "_menu" and only
         // overwrites it when Gameexe provides #MENU_SCENE.
         let (menu_scene, menu_z) = cfg
-            .as_ref()
             .and_then(|cfg| Self::gameexe_scene_entry(cfg, "MENU_SCENE"))
             .unwrap_or_else(|| ("_menu".to_string(), 0));
         BootConfig {
@@ -693,26 +691,12 @@ impl SiglusHost {
         }
     }
 
-    fn try_load_gameexe(project_dir: &Path) -> Option<GameexeConfig> {
-        let path = crate::resource::find_initial_gameexe_path(project_dir).ok()?;
-        let raw = crate::resource::read_file_bytes(&path).ok()?;
-        if path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
-        {
-            let text = String::from_utf8(raw).ok()?;
-            return Some(GameexeConfig::from_text(&text));
-        }
-        let opt = load_gameexe_decode_options(project_dir).ok()?;
-        let (text, _report) = decode_gameexe_dat_bytes(&raw, &opt).ok()?;
-        Some(GameexeConfig::from_text(&text))
-    }
-
     fn init_vm(
         config: &SiglusHostConfig,
         boot: &BootConfig,
         initial_size: (u32, u32),
+        decoded_gameexe: Option<crate::runtime::tables::DecodedGameexe>,
+        gameexe_notes: Vec<String>,
     ) -> Result<SceneVm<'static>> {
         let project_dir = config.project_dir.clone();
         switch_startup_marker!(b"siglus_switch: vm scene-pck-path begin\n\0");
@@ -758,7 +742,15 @@ impl SiglusHost {
         };
         stream.jump_to_z_label(start_z.max(0) as usize)?;
         switch_startup_marker!(b"siglus_switch: vm command-context begin\n\0");
-        let mut ctx = CommandContext::new(project_dir);
+        let mut ctx = CommandContext::new_with_gameexe(project_dir, decoded_gameexe, gameexe_notes);
+        if let Some(code) = config
+            .language_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ctx.globals.system.language_code = code.to_string();
+        }
         switch_startup_marker!(b"siglus_switch: vm command-context complete\n\0");
         let active_append = ctx.globals.append_dir.clone();
         switch_startup_marker!(b"siglus_switch: vm scene-metadata begin\n\0");

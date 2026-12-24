@@ -390,10 +390,14 @@ impl MutatorWait {
 
 impl LongOp for MutatorWait {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
-        let skip = machine.sys.should_fast_forward()
+        let fast_forward = machine.sys.should_fast_forward();
+        let skip = fast_forward
             || (self.clickable && machine.sys.input.take_click().is_some());
         if skip {
             self.finish(machine);
+            if fast_forward {
+                machine.yield_frame = true;
+            }
             return Ok(true);
         }
         Ok(!self.busy(machine))

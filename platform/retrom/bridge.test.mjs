@@ -5,13 +5,19 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("./bridge.mjs", import.meta.url), "utf8");
 
-async function fixture(failure, hooks = {}) {
+async function fixture(failure, hooks = {}, extraEnv = {}) {
   const contexts = [];
-  const events = new Map(), frames = new Map(), calls = [];
+  const events = new Map(), docEvents = new Map(), frames = new Map(), calls = [], languageCodes = [];
+  const writtenFiles = new Map();
   let nextFrame = 0;
   const target = {
     addEventListener(type, handler) {events.set(type, handler);},
     removeEventListener(type) {events.delete(type);},
+  };
+  const docTarget = extraEnv.document ?? {
+    hidden: false,
+    addEventListener(type, handler) {docEvents.set(type, handler);},
+    removeEventListener(type) {docEvents.delete(type);},
   };
   class AudioContext {
     state = "running";
@@ -23,8 +29,13 @@ async function fixture(failure, hooks = {}) {
   const memory = {buffer: new ArrayBuffer(20)};
   new Uint8Array(memory.buffer, 4, 16).set([10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]);
   const drawn = [];
-  const context = vm.createContext({AudioContext, Set, Blob, Uint8ClampedArray, failure, hooks, calls, memory, drawn,
+  const context = vm.createContext({AudioContext, Set, Blob, Uint8ClampedArray, Uint8Array, DataView, TextEncoder,
+    failure, hooks, calls, languageCodes, writtenFiles, memory, drawn, extraEnv,
     window: target,
+    document: docTarget,
+    ...(extraEnv.Worker ? {Worker: extraEnv.Worker} : {}),
+    ...(extraEnv.indexedDB ? {indexedDB: extraEnv.indexedDB} : {}),
+    ...(extraEnv.crypto ? {crypto: extraEnv.crypto} : {}),
     requestAnimationFrame: callback => {frames.set(++nextFrame, callback); return nextFrame;},
     cancelAnimationFrame: id => frames.delete(id),
   });
@@ -38,12 +49,16 @@ async function fixture(failure, hooks = {}) {
   module("./pkg/siglus_scene_vm.js", `
     const CachedAudioContext = AudioContext;
     export default async () => {if (failure === "init") throw Error("init failed"); return {memory};};
-    export function retrom_resource_key() {return "";}
+    export function retrom_resource_key(game, scene) {
+      calls.push("resource_key:main");
+      return extraEnv.resourceKeyFn ? extraEnv.resourceKeyFn(game, scene) : "override_string_encryption = \\"mdl\\"\\n";
+    }
     export function retrom_clear_text_hook() {calls.push("hook:clear");}
     export function retrom_set_text_hook(bytes) {
       if (failure === "textHook") throw Error("invalid RTXTTHK1");
       calls.push("hook:set:" + bytes.length);
     }
+    export function retrom_set_language_code(code) {languageCodes.push(code);}
     export function launcherClearFonts() {calls.push("fonts:clear");}
     export function launcherAddFont(bytes) {calls.push("fonts:add:" + bytes.length);}
     export class RetromRenderer {static async create() {return new RetromRenderer();}}
@@ -57,7 +72,8 @@ async function fixture(failure, hooks = {}) {
       async step() {calls.push("step"); return hooks.step ? await hooks.step() : false;}
       persist() {calls.push("persist");} stop() {calls.push("stop"); hooks.stop?.();}
       free() {calls.push("free");} paused() {calls.push("paused");}
-      key() {calls.push("key");} text() {calls.push("text");} volume() {calls.push("volume");}
+      key(code, down) {calls.push(extraEnv.detailedKeys ? "key:" + code + ":" + down : "key");}
+      text() {calls.push("text");} volume() {calls.push("volume");}
       pointer(...args) {calls.push("pointer"); return hooks.pointer?.(...args);}
     }
     export class RetromFramebufferGame {
@@ -83,7 +99,12 @@ async function fixture(failure, hooks = {}) {
   module("./project.mjs", `
     export const projectView = (_files, _lang, _readFile, overlayRoots = []) => {
       calls.push("view:" + JSON.stringify(overlayRoots));
-      return {exists: () => true, count: () => 0};
+      if (extraEnv.viewFactory) return extraEnv.viewFactory(writtenFiles);
+      return {
+        exists: () => true,
+        count: () => 0,
+        set: (name, bytes) => writtenFiles.set(name, bytes),
+      };
     };
     export const resolveOverlayFont = (files, _roots, fontPath) => {
       const found = files.find(f => f.path === fontPath);
@@ -106,7 +127,14 @@ async function fixture(failure, hooks = {}) {
     if (result.status === "linked") await result.evaluate();
     return result;
   };
-  const bridge = new vm.SourceTextModule(source, {context, identifier: "bridge.mjs", importModuleDynamically: load});
+  const bridge = new vm.SourceTextModule(source, {
+    context,
+    identifier: "bridge.mjs",
+    importModuleDynamically: load,
+    initializeImportMeta(meta) {
+      if (extraEnv.importMetaUrl) meta.url = extraEnv.importMetaUrl;
+    },
+  });
   await bridge.link(load); await bridge.evaluate();
   const create = (extra = {}) => bridge.namespace.create({canvas: {
     style: {},
@@ -119,7 +147,7 @@ async function fixture(failure, hooks = {}) {
     },
     focus() {}, getBoundingClientRect() {return {left: 0, top: 0, width: 1280, height: 720};}, ...target,
   }, files: [], language: "chs", identity: "test", onFailure: error => {throw error;}, ...extra});
-  return {create, contexts, context, AudioContext, calls, events, frames, drawn,
+  return {create, contexts, context, AudioContext, calls, languageCodes, writtenFiles, events, docEvents, docTarget, frames, drawn,
     frame() {const [id, callback] = frames.entries().next().value; frames.delete(id); callback();}};
 }
 
@@ -315,4 +343,172 @@ test("framebuffer bridge skips redundant putImageData when frame_generation is u
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.drawn.length, 2);
   await session.close();
+});
+
+test("bridge suppresses repeated keydown, reconciles stuck modifiers, and releases input on visibilitychange", async () => {
+  const f = await fixture(undefined, {}, {detailedKeys: true});
+  const session = await f.create({engine: "reallive", nls: "auto", language: undefined});
+  f.calls.length = 0;
+
+  let prevented = 0;
+  const keydown = f.events.get("keydown");
+  const pointermove = f.events.get("pointermove");
+  keydown({type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, repeat: false, preventDefault() {prevented++;}});
+  // Auto-repeat while Ctrl is already held must not flood game.key(17, true),
+  // while still calling preventDefault().
+  keydown({type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, repeat: true, preventDefault() {prevented++;}});
+  keydown({type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, repeat: true, preventDefault() {prevented++;}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(prevented, 3);
+  assert.deepEqual(f.calls, ["key:17:true"]);
+
+  // Pointer event reporting ctrlKey === false reconciles missed Ctrl keyup.
+  f.calls.length = 0;
+  pointermove({type: "pointermove", clientX: 50, clientY: 60, ctrlKey: false, shiftKey: false, preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, ["key:17:false", "pointer"]);
+
+  // Shift stuck recovery via keydown reporting shiftKey === false.
+  f.calls.length = 0;
+  keydown({type: "keydown", code: "ShiftLeft", key: "Shift", shiftKey: true, repeat: false, preventDefault() {}});
+  keydown({type: "keydown", code: "Enter", key: "Enter", shiftKey: false, ctrlKey: false, repeat: false, preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, ["key:16:true", "key:16:false", "key:13:true"]);
+
+  // visibilitychange to hidden releases all currently held keys.
+  f.calls.length = 0;
+  f.docTarget.hidden = true;
+  f.docEvents.get("visibilitychange")();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, ["key:13:false"]);
+
+  await session.close();
+  assert.equal(f.docEvents.size, 0);
+});
+
+test("bridge configures Siglus language code for chs and clears it for original or non-Siglus", async () => {
+  const f = await fixture();
+  const s1 = await f.create({engine: "siglus", language: "chs"});
+  await s1.close();
+  const s2 = await f.create({engine: "siglus", language: "original"});
+  await s2.close();
+  const s3 = await f.create({engine: "reallive", nls: "auto", language: "chs"});
+  await s3.close();
+  assert.deepEqual(f.languageCodes, ["zh", null, null]);
+});
+
+test("bridge offloads encrypted Siglus key recovery to Worker, caches in IndexedDB, and falls back cleanly", async () => {
+  const idbStore = new Map();
+  const mockIndexedDB = {
+    open() {
+      const req = {};
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: {contains: () => true},
+          createObjectStore() {},
+          close() {},
+          transaction(_store, mode) {
+            const tx = {};
+            tx.objectStore = () => ({
+              get(key) {
+                const r = {};
+                queueMicrotask(() => {r.result = idbStore.get(key); r.onsuccess?.();});
+                return r;
+              },
+              put(val, key) {
+                idbStore.set(key, val);
+                queueMicrotask(() => {tx.oncomplete?.();});
+              },
+            });
+            return tx;
+          },
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const gameexe = new Uint8Array(32);
+  new DataView(gameexe.buffer).setUint32(4, 1, true); // exe key required
+  const scenepck = new Uint8Array(128);
+  new DataView(scenepck.buffer).setUint32(84, 1, true);
+
+  const viewFactory = writtenFiles => ({
+    exists: name => name === "Gameexe.dat" || name === "Scene.pck",
+    original: async name => (name === "Gameexe.dat" ? gameexe : scenepck),
+    set: (name, bytes) => writtenFiles.set(name, bytes),
+    count: () => 2,
+  });
+
+  const workerEvents = [];
+  class MockWorker {
+    constructor(url, opts) {
+      workerEvents.push({event: "spawn", url, opts});
+      this.listeners = new Map();
+    }
+    addEventListener(type, fn) {this.listeners.set(type, fn);}
+    postMessage(msg) {
+      workerEvents.push({event: "post", type: msg.type, wasmURL: msg.wasmURL});
+      queueMicrotask(() => {
+        this.listeners.get("message")?.({
+          data: {type: msg.type, id: msg.id, ok: true, config: 'override_string_encryption = "mdl"\nkey = [1, 2, 3]\n'},
+        });
+      });
+    }
+    terminate() {workerEvents.push({event: "terminate"});}
+  }
+
+  // 1) Cache miss: offloads to Worker, skips main-thread retrom_resource_key, populates IDB.
+  const f1 = await fixture(undefined, {}, {
+    Worker: MockWorker,
+    indexedDB: mockIndexedDB,
+    crypto: globalThis.crypto,
+    importMetaUrl: "blob:https://retrom.test/siglus-mjs",
+    viewFactory,
+  });
+  const s1 = await f1.create({engine: "siglus", language: "original", wasmURL: "blob:https://retrom.test/siglus-wasm"});
+  assert.equal(workerEvents.filter(e => e.event === "spawn").length, 1);
+  assert.equal(workerEvents[0].url, "blob:https://retrom.test/siglus-mjs");
+  assert.equal(workerEvents.filter(e => e.event === "terminate").length, 1);
+  assert.ok(!f1.calls.includes("resource_key:main"));
+  assert.equal(new TextDecoder().decode(f1.writtenFiles.get("key.toml")), 'override_string_encryption = "mdl"\nkey = [1, 2, 3]\n');
+  assert.equal(idbStore.size, 1);
+  await s1.close();
+
+  // 2) Cache hit: reuses IndexedDB entry without spawning Worker or calling main-thread recovery.
+  workerEvents.length = 0;
+  const f2 = await fixture(undefined, {}, {
+    Worker: MockWorker,
+    indexedDB: mockIndexedDB,
+    crypto: globalThis.crypto,
+    importMetaUrl: "blob:https://retrom.test/siglus-mjs",
+    viewFactory,
+  });
+  const s2 = await f2.create({engine: "siglus", language: "original", wasmURL: "blob:https://retrom.test/siglus-wasm"});
+  assert.equal(workerEvents.length, 0);
+  assert.ok(!f2.calls.includes("resource_key:main"));
+  assert.equal(new TextDecoder().decode(f2.writtenFiles.get("key.toml")), 'override_string_encryption = "mdl"\nkey = [1, 2, 3]\n');
+  await s2.close();
+
+  // 3) Worker error fallback: seamlessly falls back to main-thread retrom_resource_key.
+  idbStore.clear();
+  class FailingWorker {
+    constructor() {this.listeners = new Map();}
+    addEventListener(type, fn) {this.listeners.set(type, fn);}
+    postMessage() {queueMicrotask(() => {this.listeners.get("error")?.(new Error("worker blocked"));});}
+    terminate() {}
+  }
+  const f3 = await fixture(undefined, {}, {
+    Worker: FailingWorker,
+    indexedDB: mockIndexedDB,
+    crypto: globalThis.crypto,
+    importMetaUrl: "blob:https://retrom.test/siglus-mjs",
+    viewFactory,
+    resourceKeyFn: () => 'override_string_encryption = "mdl"\nkey = [9, 8, 7]\n',
+  });
+  const s3 = await f3.create({engine: "siglus", language: "original", wasmURL: "blob:https://retrom.test/siglus-wasm"});
+  assert.ok(f3.calls.includes("resource_key:main"));
+  assert.equal(new TextDecoder().decode(f3.writtenFiles.get("key.toml")), 'override_string_encryption = "mdl"\nkey = [9, 8, 7]\n');
+  await s3.close();
 });
