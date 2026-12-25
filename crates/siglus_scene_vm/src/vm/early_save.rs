@@ -325,9 +325,9 @@ impl<'a> SceneVm<'a> {
         let fuchi_color = -1;
         let ruby_size = rd.i32()? as i64;
         let ruby_space = rd.i32()? as i64;
-        let _name_moji_size = rd.i32()?;
-        let _name_newline = rd.i32()?;
-        let _name_bracket = rd.i32()?;
+        let name_moji_size = rd.i32()? as i64;
+        let name_newline = rd.i32()? as i64;
+        let name_bracket = rd.i32()? as i64;
         let talk_l = rd.i32()? as i64;
         let talk_t = rd.i32()? as i64;
         let talk_r = rd.i32()? as i64;
@@ -335,7 +335,12 @@ impl<'a> SceneVm<'a> {
         m.window_moji_cnt = Some((cnt_x, cnt_y));
         m.message_pos = Some((pos_x, pos_y));
         m.moji_space = Some((space_x, space_y));
-        m.message_margin = Some((talk_l, talk_t, talk_r, talk_b));
+        m.talk_margin = (talk_l, talk_t, talk_r, talk_b);
+        m.name_moji_size = name_moji_size.max(0);
+        m.name_newline = name_newline;
+        if name_bracket != 0 {
+            m.name_bracket = name_bracket;
+        }
         m.ruby_size = ruby_size;
         m.ruby_space = ruby_space;
 

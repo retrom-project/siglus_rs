@@ -390,10 +390,14 @@ impl MutatorWait {
 
 impl LongOp for MutatorWait {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
-        let skip = machine.sys.should_fast_forward()
+        let fast_forward = machine.sys.should_fast_forward();
+        let skip = fast_forward
             || (self.clickable && machine.sys.input.take_click().is_some());
         if skip {
             self.finish(machine);
+            if fast_forward {
+                machine.yield_frame = true;
+            }
             return Ok(true);
         }
         Ok(!self.busy(machine))
@@ -503,7 +507,8 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         1024 => {
             let text = if Machine::param_count(command) > t.args {
-                machine.str_param(command, t.args)?
+                let raw = machine.str_param(command, t.args)?;
+                machine.sys.translate_hook_text(&raw)
             } else {
                 String::new()
             };
@@ -1003,7 +1008,8 @@ pub fn creation(machine: &mut Machine, command: &Command) -> Result<Next> {
             }
         }
         1200 => {
-            let text = machine.str_param(command, a)?;
+            let raw = machine.str_param(command, a)?;
+            let text = machine.sys.translate_hook_text(&raw);
             let v = ints_lenient(machine, command, a + 1)?;
             let object = install(machine, r, ObjectData::Text)?;
             object.params.text.text = text;

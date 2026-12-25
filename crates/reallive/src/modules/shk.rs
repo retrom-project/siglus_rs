@@ -29,6 +29,7 @@ impl LongOp for ShakeWait {
             } else {
                 machine.sys.gfx.screen_shake = None;
             }
+            machine.yield_frame = true;
             return Ok(true);
         }
         Ok(!running)

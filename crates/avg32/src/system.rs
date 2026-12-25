@@ -414,7 +414,8 @@ impl System {
             window_title: String::new(),
             slots: Vec::new(),
             loading: None,
-            font: TrueTypeFont::load_system().map(|font| Box::new(font) as Box<dyn GlyphSource>),
+            font: TrueTypeFont::load_for_game(&root)
+                .map(|font| Box::new(font) as Box<dyn GlyphSource>),
             novel_font,
             running: true,
             hide_window: false,

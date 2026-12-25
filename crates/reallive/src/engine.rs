@@ -757,4 +757,196 @@ mod tests {
         engine.tick(16);
         assert_eq!(engine.machine.memory.local.ints[0][5], 42);
     }
+
+    #[test]
+    fn ctrl_fast_forward_yields_per_page_and_wait_without_skipping_everything_in_one_frame() {
+        use crate::bytecode::{Opcode, asm};
+        use crate::expr::encode::{int, quoted};
+        use crate::input::Key;
+
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-ctrl-yield-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Gameexe.ini"), "#SCREENSIZE_MOD=0\n").unwrap();
+
+        let mut code = asm::marker(0);
+        // Page 1 + pause
+        code.extend(quoted(b"PageOne"));
+        code.extend(asm::command(Opcode::new(0, 3, 17, 0), 0, &[])); // pause
+        // Wait 5000ms
+        code.extend(asm::command(
+            Opcode::new(1, 4, 100, 0),
+            1,
+            &[int(5000)],
+        ));
+        // Page 2 + pause
+        code.extend(quoted(b"PageTwo"));
+        code.extend(asm::command(Opcode::new(0, 3, 17, 0), 0, &[])); // pause
+        // Page 3 + pause
+        code.extend(quoted(b"PageThree"));
+        code.extend(asm::command(Opcode::new(0, 3, 17, 0), 0, &[])); // pause
+        code.extend(asm::line(1));
+
+        let seen0 = crate::scenario::build(&code, &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let mut engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Hold Ctrl from the start.
+        engine.input(InputEvent::KeyDown(Key::Ctrl));
+
+        // Frame 1: draws PageOne and yields at its PauseOp with PageOne still visible.
+        engine.tick(16);
+        assert_eq!(engine.machine.sys.text.log, vec!["PageOne"]);
+        assert_eq!(
+            engine.machine.current_long_op().map(|op| op.name()),
+            Some("pause")
+        );
+        let win_text: String = engine.machine.sys.text.states[0]
+            .chars
+            .iter()
+            .map(|c| c.c)
+            .collect();
+        assert_eq!(win_text, "PageOne");
+
+        // Frame 2: finishes PageOne's pause, skips the 5000ms wait and yields before PageTwo.
+        engine.tick(16);
+        assert!(engine.machine.yield_frame);
+        assert_eq!(engine.machine.sys.text.log, vec!["PageOne"]);
+
+        // Frame 3: draws PageTwo and yields at PageTwo's pause.
+        engine.tick(16);
+        assert_eq!(engine.machine.sys.text.log, vec!["PageOne", "PageTwo"]);
+        assert_eq!(
+            engine.machine.current_long_op().map(|op| op.name()),
+            Some("pause")
+        );
+
+        // Frame 4: advances to PageThree and yields at PageThree's pause.
+        engine.tick(16);
+        assert_eq!(
+            engine.machine.sys.text.log,
+            vec!["PageOne", "PageTwo", "PageThree"]
+        );
+
+        // Releasing Ctrl stops fast-forward cleanly.
+        engine.input(InputEvent::KeyUp(Key::Ctrl));
+        engine.tick(16);
+        assert!(!engine.machine.halted);
+        assert_eq!(
+            engine.machine.current_long_op().map(|op| op.name()),
+            Some("pause")
+        );
+    }
+
+    #[test]
+    fn ctrl_fast_forward_does_not_skip_indefinite_click_wait_or_spin_ctrl_poll() {
+        use crate::bytecode::{Opcode, asm};
+        use crate::expr::encode::{binary, int, int_a};
+        use crate::expr::op;
+        use crate::input::Key;
+
+        let dir = std::env::temp_dir().join(format!(
+            "reallive-ctrl-clickwait-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Gameexe.ini"), "#SCREENSIZE_MOD=0\n").unwrap();
+
+        // 1) GetClick(intA[0], intA[1]) in a retry loop while store == 0.
+        // 2) Then poll CtrlPressed() in a loop while Ctrl is held.
+        let mut code = Vec::new();
+        // @click_loop (offset 0):
+        //   intA[2] = intA[2] + 1
+        //   GetClick(intA[0], intA[1])
+        //   goto_unless (store != 0) @click_loop
+        code.extend(binary(
+            &int_a(2),
+            op::ASSIGN,
+            &binary(&int_a(2), op::ADD, &int(1)),
+        ));
+        code.extend(asm::command(
+            Opcode::new(1, 4, 131, 0),
+            2,
+            &[int_a(0), int_a(1)],
+        ));
+        code.extend(asm::command(
+            Opcode::new(0, 1, 2, 0),
+            0,
+            &[binary(&[b'$', 0xc8], op::NE, &int(0))],
+        ));
+        code.extend_from_slice(&0i32.to_le_bytes());
+
+        // @ctrl_loop:
+        //   intA[3] = intA[3] + 1
+        //   CtrlPressed()
+        //   goto_unless (store == 0) @ctrl_loop
+        //   intA[4] = 99
+        let ctrl_loop_offset = code.len() as i32;
+        code.extend(binary(
+            &int_a(3),
+            op::ASSIGN,
+            &binary(&int_a(3), op::ADD, &int(1)),
+        ));
+        code.extend(asm::command(Opcode::new(1, 4, 353, 0), 0, &[]));
+        code.extend(asm::command(
+            Opcode::new(0, 1, 2, 0),
+            0,
+            &[binary(&[b'$', 0xc8], op::EQ, &int(0))],
+        ));
+        code.extend_from_slice(&ctrl_loop_offset.to_le_bytes());
+        code.extend(binary(&int_a(4), op::ASSIGN, &int(99)));
+
+        let seen0 = crate::scenario::build(&code, &[1_000_000], &[]);
+        std::fs::write(dir.join("SEEN.TXT"), crate::archive::build(&[(0, seen0)])).unwrap();
+
+        let mut opts = EngineOptions::headless(&dir);
+        opts.fonts = false;
+        let mut engine = Engine::open(opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Hold Ctrl across several ticks: GetClick must stay blocked and not spin.
+        engine.input(InputEvent::KeyDown(Key::Ctrl));
+        for _ in 0..4 {
+            engine.tick(16);
+        }
+        assert_eq!(engine.machine.memory.local.ints[0][2], 1);
+        assert_eq!(
+            engine.machine.current_long_op().map(|op| op.name()),
+            Some("wait")
+        );
+
+        // A real click satisfies GetClick and enters @ctrl_loop, where CtrlPressed
+        // polls must yield cleanly instead of burning the instruction budget.
+        engine.machine.sys.input.mouse = (120, 240);
+        engine.input(InputEvent::Press(Button::Left));
+        engine.tick(16);
+        assert_eq!(engine.machine.memory.local.ints[0][0], 120);
+        assert_eq!(engine.machine.memory.local.ints[0][1], 240);
+        assert!(engine.machine.yield_frame);
+        let ctrl_iters = engine.machine.memory.local.ints[0][3];
+        assert!(
+            ctrl_iters <= 3,
+            "CtrlPressed polling loop spun {ctrl_iters} iterations in one frame"
+        );
+        assert_eq!(engine.machine.memory.local.ints[0][4], 0);
+
+        // Releasing Ctrl exits @ctrl_loop cleanly on the next frame.
+        engine.input(InputEvent::KeyUp(Key::Ctrl));
+        engine.tick(16);
+        assert_eq!(engine.machine.memory.local.ints[0][4], 99);
+    }
 }

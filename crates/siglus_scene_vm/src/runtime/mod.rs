@@ -427,6 +427,8 @@ pub struct CommandContext {
     pub ui: ui::UiRuntime,
     /// Shared font cache for stage/object text rendering.
     pub font_cache: FontCache,
+    /// Optional in-memory `RTXTTHK1` text translation hook.
+    pub text_hook: Option<Arc<game_fs::text_hook::TextHook>>,
 
     /// Runtime-visible input state (button manager, waits, runtime systems).
     pub input: input::InputState,
@@ -1476,7 +1478,7 @@ impl CommandContext {
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
-    fn advance_message_wait(&mut self, allow: bool) -> bool {
+    pub(crate) fn advance_message_wait(&mut self, allow: bool) -> bool {
         if !allow || !self.ui.mwnd.msg.waiting {
             return false;
         }
@@ -1555,8 +1557,22 @@ impl CommandContext {
         }
     }
     pub fn new(project_dir: PathBuf) -> Self {
+        let (decoded_gameexe, gameexe_notes) = tables::load_decoded_gameexe(&project_dir);
+        Self::new_with_gameexe(project_dir, decoded_gameexe, gameexe_notes)
+    }
+
+    pub(crate) fn new_with_gameexe(
+        project_dir: PathBuf,
+        decoded_gameexe: Option<tables::DecodedGameexe>,
+        gameexe_notes: Vec<String>,
+    ) -> Self {
         let mut unknown = unknown::UnknownOpRecorder::default();
-        let tables = tables::AssetTables::load(&project_dir, &mut unknown);
+        let tables = tables::AssetTables::load_with_gameexe(
+            &project_dir,
+            decoded_gameexe,
+            gameexe_notes,
+            &mut unknown,
+        );
         // All native entry points (including the desktop executable) must
         // recover/cache the PSB key before script execution can create a model.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1572,7 +1588,17 @@ impl CommandContext {
         let audio = AudioHub::new();
         let mut images = ImageManager::new(project_dir.clone());
         let solid_white = images.solid_rgba((255, 255, 255, 255));
-        let tonecurve = tonecurve::ToneCurveRuntime::new(&project_dir);
+        let tonecurve =
+            tonecurve::ToneCurveRuntime::new_with_gameexe(&project_dir, tables.gameexe.as_ref());
+
+        let text_hook = game_fs::text_hook();
+        let font_priority = text_hook.as_ref().is_some_and(|hook| hook.font_priority());
+        let mut ui =
+            ui::UiRuntime::with_layout_profile(crate::text_layout::TextLayoutProfile::UnicodeCells);
+        ui.set_font_priority(font_priority);
+        let mut font_cache =
+            FontCache::with_layout_profile(crate::text_layout::TextLayoutProfile::UnicodeCells);
+        font_cache.set_font_priority(font_priority);
 
         let mut ctx = Self {
             images,
@@ -1593,12 +1619,9 @@ impl CommandContext {
             ids,
             int_vec_pool: IntVecPool::default(),
             gfx: graphics::GfxRuntime::default(),
-            ui: ui::UiRuntime::with_layout_profile(
-                crate::text_layout::TextLayoutProfile::UnicodeCells,
-            ),
-            font_cache: FontCache::with_layout_profile(
-                crate::text_layout::TextLayoutProfile::UnicodeCells,
-            ),
+            ui,
+            font_cache,
+            text_hook,
             input: input::InputState::default(),
             script_input: input::InputState::default(),
             wait: wait::VmWait::default(),
@@ -1736,6 +1759,77 @@ impl CommandContext {
         // C_jitan_cnv itself defensively clamps 100..400.  Preserve the latter
         // for values loaded from legacy config data.
         cfg(GET_JITAN_SPEED, original.jitan_speed).clamp(100, 400) as u16
+    }
+
+    pub fn set_text_hook(&mut self, hook: Option<Arc<game_fs::text_hook::TextHook>>) {
+        let font_priority = hook.as_ref().is_some_and(|h| h.font_priority());
+        self.text_hook = hook;
+        self.font_cache.set_font_priority(font_priority);
+        self.ui.set_font_priority(font_priority);
+        self.prepare_text_font();
+    }
+
+    pub fn text_hook_font_priority(&self) -> bool {
+        self.text_hook
+            .as_ref()
+            .is_some_and(|hook| hook.font_priority())
+    }
+
+    pub(crate) fn translate_hook_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.text_hook.as_deref() {
+            Some(hook) if !text.is_empty() => hook.translate_text(text),
+            _ => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    pub(crate) fn translate_hook_speaker<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.text_hook.as_deref() {
+            Some(hook) if !name.is_empty() => hook.translate_speaker(name),
+            _ => std::borrow::Cow::Borrowed(name),
+        }
+    }
+
+    /// Expands Siglus `＊Ａ`/`％Ａ` name flags and applies any active text hook.
+    /// Checks expanded text first, then falls back to raw template text (expanding
+    /// name flags on the translated template if matched).
+    pub(crate) fn expand_and_translate_text(&self, raw: &str) -> String {
+        let expanded = forms::global::expand_name_flags(self, raw);
+        let Some(hook) = self.text_hook.as_deref() else {
+            return expanded;
+        };
+        if let Some(mapped) = hook.resolve_text(&expanded) {
+            return mapped;
+        }
+        if expanded != raw
+            && let Some(mapped_raw) = hook.resolve_text(raw)
+        {
+            return forms::global::expand_name_flags(self, &mapped_raw);
+        }
+        expanded
+    }
+
+    /// Expands name flags on a Gameexe-resolved speaker display string and applies
+    /// any active text hook while keeping Gameexe color/voice metadata intact.
+    pub(crate) fn expand_and_translate_speaker(&self, raw: &str, gameexe_display: &str) -> String {
+        let expanded = forms::global::expand_name_flags(self, gameexe_display);
+        let Some(hook) = self.text_hook.as_deref() else {
+            return expanded;
+        };
+        if let Some(mapped) = hook.resolve_speaker(&expanded) {
+            return mapped;
+        }
+        if gameexe_display != expanded
+            && let Some(mapped) = hook.resolve_speaker(gameexe_display)
+        {
+            return forms::global::expand_name_flags(self, &mapped);
+        }
+        if raw != expanded
+            && raw != gameexe_display
+            && let Some(mapped) = hook.resolve_speaker(raw)
+        {
+            return forms::global::expand_name_flags(self, &mapped);
+        }
+        expanded
     }
 
     pub(crate) fn prepare_text_font(&mut self) {
@@ -1966,7 +2060,7 @@ impl CommandContext {
             .collect()
     }
 
-    fn gameexe_i64_default(&self, key: &str, default: i64) -> i64 {
+    pub(crate) fn gameexe_i64_default(&self, key: &str, default: i64) -> i64 {
         self.gameexe_value(key)
             .and_then(Self::parse_first_i64)
             .unwrap_or(default)
@@ -2364,8 +2458,12 @@ impl CommandContext {
         self.solid_white = self.images.solid_rgba((255, 255, 255, 255));
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
-        self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
-        self.font_cache = FontCache::with_layout_profile(self.font_cache.layout_profile());
+        let layout_profile = self.font_cache.layout_profile();
+        let font_priority = self.text_hook_font_priority();
+        let ui_font_cache = self.ui.take_font_cache();
+        self.ui = ui::UiRuntime::with_font_cache(layout_profile, ui_font_cache);
+        self.ui.set_font_priority(font_priority);
+        self.font_cache.set_font_priority(font_priority);
         self.wait = wait::VmWait::default();
         self.stack.clear();
 
@@ -5543,7 +5641,7 @@ impl CommandContext {
             return true;
         }
 
-        let mut text = modal.text.clone();
+        let mut text = self.translate_hook_text(&modal.text).into_owned();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -5554,7 +5652,7 @@ impl CommandContext {
             } else {
                 text.push_str("  ");
             }
-            text.push_str(&button.label);
+            text.push_str(&self.translate_hook_text(&button.label));
             if index == modal.cursor {
                 text.push_str(" ◀");
             }
@@ -7758,7 +7856,7 @@ impl CommandContext {
         handled
     }
 
-    fn sync_mwnd_window_ui(&mut self) {
+    pub(crate) fn sync_mwnd_window_ui(&mut self) {
         let focused = self.globals.focused_stage_mwnd;
         let wipe_active = self.globals.wipe.is_some();
         let color_table = &self.tables.color_table;
@@ -7874,6 +7972,21 @@ impl CommandContext {
                         best.map(|item| (item.file_name.as_str(), item.font_size))
                     };
 
+                    let effective_name_disp_mode = if m.novel_mode == 1 && m.name_disp_mode == 0 {
+                        1
+                    } else {
+                        m.name_disp_mode
+                    };
+                    let face_active = !m.face_file.is_empty()
+                        || m.face_list
+                            .iter()
+                            .any(|obj| obj.used && obj.object_type == 2);
+                    // C_elm_mwnd::disp (0x5b1e4e..0x5b1e9a): the separate name
+                    // window only renders in effective mode 0, and is hidden
+                    // while a face graphic is active if FACE_HIDE_NAME=1.
+                    let separate_name_visible = effective_name_disp_mode == 0
+                        && !(m.face_hide_name == 1 && face_active);
+
                     let projection = crate::runtime::ui::MwndProjectionState {
                         bg_file: (!m.waku_file.is_empty()).then(|| m.waku_file.clone()),
                         filter_file: (!m.filter_file.is_empty()).then(|| m.filter_file.clone()),
@@ -7889,7 +8002,11 @@ impl CommandContext {
                         name_filter_color: m.name_filter_color,
                         name_filter_config_color: m.name_filter_config_color,
                         name_filter_config_tr: m.name_filter_config_tr,
-                        name_waku_no: m.name_waku_no,
+                        name_waku_no: if separate_name_visible {
+                            m.name_waku_no
+                        } else {
+                            None
+                        },
                         face_file: (!m.face_file.is_empty()).then(|| m.face_file.clone()),
                         face_no: m.face_no,
                         rep_pos: m.rep_pos,
@@ -7937,7 +8054,11 @@ impl CommandContext {
                         slide_enabled: m.slide_msg,
                         slide_time: m.slide_time,
                         vertical_writing: m.vertical_writing,
-                        name_text: m.name_text.clone(),
+                        name_text: if separate_name_visible {
+                            m.name_text.clone()
+                        } else {
+                            String::new()
+                        },
                         name_extend_type: m.name_extend_type,
                         name_window_align: m.name_window_align,
                         name_window_pos: m.name_window_pos,
@@ -7946,40 +8067,43 @@ impl CommandContext {
                         name_message_pos: m.name_message_pos,
                         name_message_pos_rep: m.name_message_pos_rep,
                         name_message_margin: m.name_message_margin,
-                        name_glyphs: m
-                            .name_glyphs
-                            .iter()
-                            .map(|g| {
-                                let emoji = if g.moji_type == 0 {
-                                    None
-                                } else {
-                                    select_emoji(g.size.max(1))
-                                };
-                                crate::runtime::ui::MwndGlyphProjection {
-                                    moji_type: g.moji_type,
-                                    code: g.code,
-                                    ch: g.ch,
-                                    x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    size: g.size.max(1).min(i32::MAX as i64) as i32,
-                                    color: resolve_color(g.moji_color_no),
-                                    shadow_color: resolve_color(g.shadow_color_no),
-                                    fuchi_color: resolve_color(g.fuchi_color_no),
-                                    shadow_mode: font_shadow_mode,
-                                    shadow: draw_shadow,
-                                    fuchi: draw_fuchi,
-                                    bold: font_bold && g.moji_type == 0,
-                                    reveal_index: 0,
-                                    ruby: false,
-                                    appeared: true,
-                                    emoji_file: emoji.map(|(file, _)| file.to_string()),
-                                    emoji_font_size: emoji
-                                        .map(|(_, size)| size as i32)
-                                        .unwrap_or(0),
-                                    message_button: None,
-                                }
-                            })
-                            .collect(),
+                        name_glyphs: if separate_name_visible {
+                            m.name_glyphs
+                                .iter()
+                                .map(|g| {
+                                    let emoji = if g.moji_type == 0 {
+                                        None
+                                    } else {
+                                        select_emoji(g.size.max(1))
+                                    };
+                                    crate::runtime::ui::MwndGlyphProjection {
+                                        moji_type: g.moji_type,
+                                        code: g.code,
+                                        ch: g.ch,
+                                        x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                        y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                        size: g.size.max(1).min(i32::MAX as i64) as i32,
+                                        color: resolve_color(g.moji_color_no),
+                                        shadow_color: resolve_color(g.shadow_color_no),
+                                        fuchi_color: resolve_color(g.fuchi_color_no),
+                                        shadow_mode: font_shadow_mode,
+                                        shadow: draw_shadow,
+                                        fuchi: draw_fuchi,
+                                        bold: font_bold && g.moji_type == 0,
+                                        reveal_index: 0,
+                                        ruby: false,
+                                        appeared: true,
+                                        emoji_file: emoji.map(|(file, _)| file.to_string()),
+                                        emoji_font_size: emoji
+                                            .map(|(_, size)| size as i32)
+                                            .unwrap_or(0),
+                                        message_button: None,
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                         msg_text: {
                             let mut combined = m
                                 .message_pages
@@ -17993,6 +18117,19 @@ mod selbtn_continuous_frame_tests {
         assert!(ctx.needs_continuous_frame());
         ctx.globals.selbtn.capture_now_flag = false;
         assert!(!ctx.needs_continuous_frame());
+    }
+
+    #[test]
+    fn reset_for_scene_restart_preserves_loaded_font_cache() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.prepare_text_font();
+        let font_name = ctx.effective_font_name().to_string();
+        assert!(ctx.font_cache.is_current_for_project(&ctx.project_dir, &font_name));
+        ctx.reset_for_scene_restart();
+        assert!(
+            ctx.font_cache.is_current_for_project(&ctx.project_dir, &font_name),
+            "reset_for_scene_restart should retain loaded font_cache instead of re-parsing fonts"
+        );
     }
 }
 

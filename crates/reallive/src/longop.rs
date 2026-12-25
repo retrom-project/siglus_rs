@@ -102,7 +102,14 @@ impl LongOp for Wait {
             }
         }
         let now = machine.sys.now();
-        let mut done = !self.unskippable && machine.sys.should_fast_forward();
+        // Indefinite click waits (`GetClick`, `KEYWAIT`, `KEYWAIT_NOMOUSECLEAR`)
+        // have no deadline or event; fast-forwarding them with `store = 0` would
+        // break interactive prompts and spin script wait loops.
+        let indefinite_click_wait =
+            self.until.is_none() && matches!(self.event, WaitEvent::None) && self.break_on_click;
+        let fast_forward_done =
+            !self.unskippable && !indefinite_click_wait && machine.sys.should_fast_forward();
+        let mut done = fast_forward_done;
         if let Some(until) = self.until {
             done |= now >= until;
         }
@@ -133,6 +140,9 @@ impl LongOp for Wait {
         if done && self.break_on_click {
             self.record_location(machine)?;
             machine.store = 0;
+        }
+        if fast_forward_done {
+            machine.yield_frame = true;
         }
         Ok(done)
     }
@@ -175,6 +185,9 @@ impl LongOp for TransitionOp {
         if skip || time == 0 || now >= self.start + time {
             machine.sys.gfx.transition_frame = None;
             machine.sys.gfx.dirty = true;
+            if skip {
+                machine.yield_frame = true;
+            }
             return Ok(true);
         }
         let t = (now - self.start) as f64 / time as f64;
@@ -249,6 +262,7 @@ impl ZoomOp {
 
 impl LongOp for ZoomOp {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
+        let fast_forward = machine.sys.should_fast_forward();
         let t = progress(machine, self.start, self.time);
         let area = lerp_rect(self.from, self.to, t);
         machine.sys.gfx.dc_mut(0)?.stretch_blit(
@@ -258,7 +272,13 @@ impl LongOp for ZoomOp {
             255,
             crate::surface::Blend::Copy,
         );
-        Ok(t >= 1.0)
+        if t >= 1.0 {
+            if fast_forward {
+                machine.yield_frame = true;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn name(&self) -> &'static str {
@@ -294,9 +314,13 @@ impl FlashOp {
 
 impl LongOp for FlashOp {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
+        let fast_forward = machine.sys.should_fast_forward();
         if progress(machine, self.start, self.time) >= 1.0 {
             machine.sys.gfx.transition_frame = None;
             machine.sys.gfx.dirty = true;
+            if fast_forward {
+                machine.yield_frame = true;
+            }
             return Ok(true);
         }
         let mut frame = machine
@@ -374,6 +398,7 @@ impl PanOp {
 impl LongOp for PanOp {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
         use crate::surface::{Blend, Rect};
+        let fast_forward = machine.sys.should_fast_forward();
         let t = progress(machine, self.start, self.time);
         let w = self.window;
         let dc0 = machine.sys.gfx.dc_mut(0)?;
@@ -448,7 +473,13 @@ impl LongOp for PanOp {
                 dc0.blit(&canvas, canvas.rect(), w.x, w.y, 255, Blend::Copy, None);
             }
         }
-        Ok(t >= 1.0)
+        if t >= 1.0 {
+            if fast_forward {
+                machine.yield_frame = true;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn name(&self) -> &'static str {

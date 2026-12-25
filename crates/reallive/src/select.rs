@@ -31,7 +31,13 @@ pub struct Choice {
 
 /// Evaluates options; returns the visible ones and the initial cursor.
 pub fn evaluate(machine: &mut Machine, select: &Select) -> Result<(Vec<Choice>, Option<usize>)> {
-    evaluate_options(machine, &select.options)
+    let (mut choices, cursor) = evaluate_options(machine, &select.options)?;
+    for choice in &mut choices {
+        if !choice.blank {
+            choice.text = machine.sys.translate_hook_text(&choice.text);
+        }
+    }
+    Ok((choices, cursor))
 }
 
 /// Evaluates a slice of select-style options (used by `select` and `MULTI_MESSAGE`).

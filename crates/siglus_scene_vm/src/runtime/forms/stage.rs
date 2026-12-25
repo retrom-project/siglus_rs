@@ -3176,12 +3176,12 @@ fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
     st.add_msg(s, s, scn_no, line_no);
 }
 
-fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
+fn msgbk_add_name(ctx: &mut CommandContext, original_name: &str, disp_name: &str) {
     let (scn_no, line_no) = msgbk_scene_line(ctx);
     let Some(st) = msgbk_state_mut(ctx) else {
         return;
     };
-    st.add_name(s, s, scn_no, line_no);
+    st.add_name(original_name, disp_name, scn_no, line_no);
 }
 
 fn msgbk_add_koe(ctx: &mut CommandContext, koe_no: i64, chara_no: i64) {
@@ -3398,7 +3398,11 @@ fn ensure_mwnd(ctx: &mut CommandContext, st: &mut StageFormState, stage_idx: i64
             m.message_margin = Some(t.message_margin);
             m.window_moji_cnt = (t.moji_cnt.0 > 0 && t.moji_cnt.1 > 0).then_some(t.moji_cnt);
             m.name_disp_mode = t.name_disp_mode;
+            m.name_newline = t.name_newline;
             m.name_bracket = t.name_bracket;
+            m.name_moji_size = t.name_moji_size.max(1);
+            m.name_moji_space = t.name_moji_space;
+            m.name_moji_cnt = t.name_moji_cnt;
             m.name_window_pos = t.name_window_pos;
             m.name_window_size = t.name_window_size;
             let name_w = t.name_window_size.0.max(1);
@@ -3414,7 +3418,9 @@ fn ensure_mwnd(ctx: &mut CommandContext, st: &mut StageFormState, stage_idx: i64
             m.name_message_margin = t.name_msg_margin;
             m.name_extend_type = t.name_extend_type;
             m.name_window_align = t.name_window_align;
+            m.talk_margin = t.talk_margin;
             m.overflow_check_size = t.overflow_check_size;
+            m.msg_back_insert_nl = t.msg_back_insert_nl;
             m.face_hide_name = t.face_hide_name;
             m.default_moji_size = t.moji_size.max(1);
             // C_elm_mwnd::reinit resolves negative per-window colors against
@@ -6552,9 +6558,10 @@ fn update_string_backend_with_layers(
     stage_idx: i64,
 ) {
     let source_text = obj.string_value.clone().unwrap_or_default();
+    let display_text = ctx.translate_hook_text(&source_text);
     let vertical = ctx.tables.mwnd_render.vertical_writing;
     let (positioned, layout_w, layout_h) =
-        object_string_glyph_layout(ctx, obj, &source_text, vertical);
+        object_string_glyph_layout(ctx, obj, &display_text, vertical);
 
     let disp = obj.lookup_int_prop(&ctx.ids, ctx.ids.obj_disp).unwrap_or(0) != 0;
     let x = if ctx.ids.obj_x != 0 {
@@ -13476,7 +13483,9 @@ fn resolve_mwnd_op(_ids: &constants::RuntimeConstants, op: i32) -> Option<MwndOp
         constants::MWND_PP => Some(MwndOpKind::Pp),
         constants::MWND_R => Some(MwndOpKind::R),
         constants::MWND_PAGE => Some(MwndOpKind::PageWait),
-        constants::MWND_SET_NAMAE | constants::MWND____OVER_FLOW_NAMAE => Some(MwndOpKind::SetName),
+        constants::MWND_SET_NAMAE
+        | constants::MWND_NAMAE
+        | constants::MWND____OVER_FLOW_NAMAE => Some(MwndOpKind::SetName),
         constants::MWND_NEXT_MSG => Some(MwndOpKind::NextMsg),
         constants::MWND_MULTI_MSG => Some(MwndOpKind::MultiMsg),
         constants::MWND_RUBY => Some(MwndOpKind::Ruby),
@@ -14103,8 +14112,16 @@ fn mwnd_rebuild_name_glyphs(ctx: &CommandContext, m: &mut MwndState, mwnd_idx: u
         .get(mwnd_idx)
         .cloned()
         .unwrap_or_default();
-    let default_size = template.name_moji_size.max(1);
-    let (space_x, _space_y) = template.name_moji_space;
+    let default_size = if m.name_moji_size > 0 {
+        m.name_moji_size
+    } else {
+        template.name_moji_size.max(1)
+    };
+    let (space_x, _space_y) = if m.initialized_from_gameexe {
+        m.name_moji_space
+    } else {
+        template.name_moji_space
+    };
     let mut cur_size = default_size;
     let default_color_no = m.name_moji_color.unwrap_or(-1);
     let mut cur_color_no = default_color_no;
@@ -14912,18 +14929,200 @@ fn clear_mwnd_face_list(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndSt
     m.face_list = face_list;
 }
 
-fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
-    clear_mwnd_face_list(ctx, stage_idx, m);
-    mwnd_clear_message_layout(m);
+fn reset_mwnd_name_window_rect(m: &mut MwndState) {
+    let width = m.name_window_size.0.max(1);
+    let height = m.name_window_size.1.max(1);
+    let left = match m.name_window_align {
+        1 => -(width / 2),
+        2 => -width,
+        _ => 0,
+    };
+    m.name_window_rect = (left, 0, left.saturating_add(width), height);
+}
+
+fn clear_mwnd_name_state(ctx: &mut CommandContext, m: &mut MwndState) {
     m.name_text.clear();
+    m.name_glyphs.clear();
+    m.name_appear = false;
+    reset_mwnd_name_window_rect(m);
     m.chara_color_mod = None;
     m.chara_moji_color = None;
     m.chara_shadow_color = None;
     m.chara_fuchi_color = None;
+    ctx.ui.clear_name();
+}
+
+fn mwnd_effective_name_disp_mode(m: &MwndState) -> i64 {
+    if m.novel_mode == 1 && m.name_disp_mode == 0 {
+        1
+    } else {
+        m.name_disp_mode
+    }
+}
+
+fn format_bracketed_name(name: &str, bracket: i64) -> String {
+    if bracket == 1 && !name.is_empty() {
+        format!("【{name}】")
+    } else {
+        name.to_string()
+    }
+}
+
+fn mwnd_add_msg_inline_text(ctx: &CommandContext, m: &mut MwndState, text: &str) -> String {
+    // C_elm_mwnd_msg::add_msg (0x5b90c0): when transitioning from a talk block
+    // (cur_msg_type == 1) to narration, apply TALK_MARGIN.bottom before layout.
+    if !m.cur_msg_type_decided && m.cur_msg_type == 1 {
+        m.cursor_pos.1 = m.cursor_pos.1.saturating_add(m.talk_margin.3);
+    }
+    let overflow = mwnd_append_styled_text(ctx, m, text);
+    if !m.cur_msg_type_decided {
+        m.cur_msg_type = 0;
+        m.cur_msg_type_decided = true;
+    }
+    overflow
+}
+
+fn mwnd_add_inline_name(ctx: &mut CommandContext, m: &mut MwndState, formatted_name: &str) {
+    // C_elm_mwnd_msg::add_name (0x5b9110): when transitioning from narration
+    // (cur_msg_type == 0) to talk, apply TALK_MARGIN.top before layout.
+    if !m.cur_msg_type_decided && m.cur_msg_type == 0 {
+        m.cursor_pos.1 = m.cursor_pos.1.saturating_add(m.talk_margin.1);
+    }
+    // Temporarily swap cur.moji_size with name_moji_size for both the inline
+    // name glyphs and the optional NAME_NEWLINE advance (0x5b9132..0x5b91a0).
+    let saved_moji_size = m.moji_size;
+    let inline_name_size = if m.name_moji_size > 0 {
+        m.name_moji_size
+    } else {
+        m.default_moji_size.max(1)
+    };
+    m.moji_size = Some(inline_name_size);
+
+    let overflow = mwnd_append_styled_text(ctx, m, formatted_name);
+    let accepted_len = formatted_name.len().saturating_sub(overflow.len());
+    let accepted = &formatted_name[..accepted_len];
+    if !accepted.is_empty() {
+        m.msg_text.push_str(accepted);
+        start_mwnd_auto_message(ctx, m);
+        ctx.ui.append_message(accepted);
+        m.text_dirty = true;
+    }
+
+    if m.name_newline == 1 {
+        m.cursor_pos.0 = m.talk_margin.0;
+        m.indent_count = 1;
+        m.indent_pos = if m.vertical_writing {
+            m.cursor_pos.1
+        } else {
+            m.talk_margin.0
+        };
+        m.indent_moji = None;
+        m.indent = true;
+        mwnd_new_line_indent_state(m);
+        m.msg_text.push('\n');
+        ctx.ui.append_linebreak();
+        m.text_dirty = true;
+    }
+
+    m.moji_size = saved_moji_size;
+
+    if !m.cur_msg_type_decided {
+        m.cur_msg_type = 1;
+        m.cur_msg_type_decided = true;
+    }
+    // C_elm_mwnd::set_line_head() (0x5b3420): called immediately after inline
+    // add_name so the dialogue line's opening quote can establish auto-indent.
+    m.line_head = true;
+}
+
+fn apply_mwnd_name(
+    ctx: &mut CommandContext,
+    m: &mut MwndState,
+    mwnd_idx: usize,
+    raw_name: &str,
+) {
+    // tnm_msg_proc_name (0x626280): early-return when the separate name window
+    // already holds a speaker name for the current message block.
+    if !m.name_text.is_empty() {
+        return;
+    }
+
+    super::syscom::reveal_config_voice_name(ctx, raw_name);
+    let resolved_name = resolve_gameexe_namae(&ctx.tables, raw_name);
+    let display_name = ctx.expand_and_translate_speaker(raw_name, &resolved_name.display);
+    m.chara_color_mod = resolved_name.color_mod;
+    m.chara_moji_color = resolved_name.moji_color_no;
+    m.chara_shadow_color = resolved_name.shadow_color_no;
+    m.chara_fuchi_color = resolved_name.fuchi_color_no;
+
+    let effective_mode = mwnd_effective_name_disp_mode(m);
+    let formatted_name = format_bracketed_name(&display_name, m.name_bracket);
+
+    match effective_mode {
+        0 => {
+            m.name_text = formatted_name.clone();
+            m.name_appear = !formatted_name.is_empty();
+            mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &formatted_name);
+            ctx.ui.set_name(formatted_name);
+        }
+        1 => {
+            m.name_text.clear();
+            m.name_glyphs.clear();
+            m.name_appear = false;
+            reset_mwnd_name_window_rect(m);
+            ctx.ui.clear_name();
+            if !formatted_name.is_empty() {
+                mwnd_add_inline_name(ctx, m, &formatted_name);
+            }
+        }
+        _ => {
+            // NAME_DISP_MODE=2 (hidden): render neither in the separate name
+            // window nor inline in the message box.
+            m.name_text.clear();
+            m.name_glyphs.clear();
+            m.name_appear = false;
+            reset_mwnd_name_window_rect(m);
+            ctx.ui.clear_name();
+        }
+    }
+
+    // Backlog update matching tnm_msg_proc_name (0x626478..0x6265aa):
+    // MSGBK.NAME_DISP_MODE defaults to -1 (follow MWND effective mode & bracket),
+    // MSGBK.NAME_BRACKET defaults to 1.
+    if !ctx.globals.script.msg_back_off && !display_name.is_empty() {
+        let msgbk_name_mode = ctx.gameexe_i64_default("MSGBK.NAME_DISP_MODE", -1);
+        match msgbk_name_mode {
+            -1 => {
+                if effective_mode == 2 {
+                    msgbk_add_name(ctx, &display_name, "");
+                } else if m.name_bracket == 0 {
+                    msgbk_add_name(ctx, &display_name, &display_name);
+                } else if m.name_bracket == 1 {
+                    let bracketed = format_bracketed_name(&display_name, 1);
+                    msgbk_add_name(ctx, &display_name, &bracketed);
+                }
+            }
+            1 => {
+                let msgbk_bracket = ctx.gameexe_i64_default("MSGBK.NAME_BRACKET", 1);
+                if msgbk_bracket == 0 {
+                    msgbk_add_name(ctx, &display_name, &display_name);
+                } else if msgbk_bracket == 1 {
+                    let bracketed = format_bracketed_name(&display_name, 1);
+                    msgbk_add_name(ctx, &display_name, &bracketed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
+    clear_mwnd_face_list(ctx, stage_idx, m);
+    mwnd_clear_message_layout(m);
+    clear_mwnd_name_state(ctx, m);
     m.key_icon_appear = false;
     m.key_icon_pos = None;
     ctx.ui.clear_message();
-    ctx.ui.clear_name();
     m.multi_msg = false;
     ctx.globals.script.multi_msg_mode = false;
     m.text_dirty = false;
@@ -14937,6 +15136,10 @@ fn clear_mwnd_for_novel_one_msg(m: &mut MwndState) {
     m.chara_shadow_color = None;
     m.chara_fuchi_color = None;
     m.koe = None;
+    // C_elm_mwnd::clear_for_novel_one_msg (0x5b42e0): allow the next block to
+    // decide its talk/narration type while preserving the previous cur_msg_type
+    // for TALK_MARGIN transitions.
+    m.cur_msg_type_decided = false;
 }
 
 fn start_mwnd_msg_block_if_needed(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
@@ -14980,17 +15183,32 @@ fn mwnd_commit_read_flags(ctx: &mut CommandContext, m: &mut MwndState) {
 
 fn apply_mwnd_novel_clear(ctx: &mut CommandContext, m: &mut MwndState) {
     mwnd_commit_read_flags(ctx, m);
-    mwnd_clear_message_layout(m);
+    // All prior lines were already fully revealed before the key wait finished;
+    // mark them appeared so subsequent lines never hide or re-typewrite them.
+    for page in &mut m.message_pages {
+        for glyph in &mut page.glyphs {
+            glyph.appeared = true;
+        }
+    }
+    for glyph in &mut m.glyphs {
+        glyph.appeared = true;
+    }
     m.key_icon_appear = false;
     m.key_icon_pos = None;
-    ctx.ui.clear_message();
-    // C_elm_mwnd_msg::novel_clear keeps the cursor on the next indented line.
+    // C_elm_mwnd::novel_clear (sub_5B3470 -> sub_5B9310): preserve all prior
+    // glyphs, message pages, and msg_text; clear indent state; advance the
+    // cursor to the next line; append '\n' (keeping ctx.ui in sync without
+    // wiping); and mark line_head = true.
+    mwnd_clear_indent_state(m);
     mwnd_new_line_indent_state(m);
     m.msg_text.push('\n');
+    ctx.ui.append_linebreak();
+    m.line_head = true;
     m.multi_msg = false;
     ctx.globals.script.multi_msg_mode = false;
     ctx.globals.script.cur_koe_no = -1;
     ctx.globals.script.cur_chr_no = -1;
+    ctx.globals.script.auto_mode_moji_cnt = 0;
     ctx.globals.syscom.replay_koe = None;
     m.text_dirty = false;
     m.clear_ready = false;
@@ -15049,7 +15267,7 @@ fn wait_after_mwnd_print_if_needed(ctx: &mut CommandContext, m: &mut MwndState) 
 
 pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i64) -> bool {
     ctx.prepare_text_font();
-    let text = super::global::expand_name_flags(ctx, text);
+    let text = ctx.expand_and_translate_text(text);
     let text = text.as_str();
     let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
     ctx.globals.last_mwnd_stage_idx = stage_idx;
@@ -15066,7 +15284,7 @@ pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i6
 
         if !text.is_empty() {
             start_mwnd_msg_block_if_needed(ctx, stage_idx, m);
-            let overflow = mwnd_append_styled_text(ctx, m, text);
+            let overflow = mwnd_add_msg_inline_text(ctx, m, text);
             let accepted_len = text.len().saturating_sub(overflow.len());
             let accepted = &text[..accepted_len];
             if !accepted.is_empty() {
@@ -15102,21 +15320,7 @@ pub fn cd_name_current_mwnd(ctx: &mut CommandContext, name: &str) -> bool {
         };
 
         start_mwnd_msg_block_if_needed(ctx, stage_idx, m);
-        if m.name_text.is_empty() {
-            super::syscom::reveal_config_voice_name(ctx, name);
-            let resolved_name = resolve_gameexe_namae(&ctx.tables, name);
-            let display_name = super::global::expand_name_flags(ctx, &resolved_name.display);
-            m.chara_color_mod = resolved_name.color_mod;
-            m.chara_moji_color = resolved_name.moji_color_no;
-            m.chara_shadow_color = resolved_name.shadow_color_no;
-            m.chara_fuchi_color = resolved_name.fuchi_color_no;
-            m.name_text = display_name.clone();
-            mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &display_name);
-            ctx.ui.set_name(display_name.clone());
-            if !display_name.is_empty() {
-                msgbk_add_name(ctx, &display_name);
-            }
-        }
+        apply_mwnd_name(ctx, m, mwnd_idx, name);
         true
     })
 }
@@ -15423,7 +15627,9 @@ fn dispatch_mwnd_item_op(
             m.msg_text.push('\u{0007}');
             mwnd_new_line_no_indent_state(m);
             ctx.ui.append_linebreak();
-            msgbk_add_new_line_no_indent(ctx);
+            if m.msg_back_insert_nl != 0 {
+                msgbk_add_new_line_no_indent(ctx);
+            }
             m.text_dirty = true;
             push_ok(ctx, ret_form);
             true
@@ -15432,7 +15638,9 @@ fn dispatch_mwnd_item_op(
             m.msg_text.push('\n');
             mwnd_new_line_indent_state(m);
             ctx.ui.append_linebreak();
-            msgbk_add_new_line_indent(ctx);
+            if m.msg_back_insert_nl != 0 {
+                msgbk_add_new_line_indent(ctx);
+            }
             m.text_dirty = true;
             push_ok(ctx, ret_form);
             true
@@ -15443,10 +15651,10 @@ fn dispatch_mwnd_item_op(
                 .and_then(|v| v.as_str())
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()))
                 .unwrap_or("");
-            let msg = super::global::expand_name_flags(ctx, msg);
+            let msg = ctx.expand_and_translate_text(msg);
             let msg = msg.as_str();
             if !msg.is_empty() {
-                let overflow = mwnd_append_styled_text(ctx, m, msg);
+                let overflow = mwnd_add_msg_inline_text(ctx, m, msg);
                 let accepted_len = msg.len().saturating_sub(overflow.len());
                 let accepted = &msg[..accepted_len];
                 if !accepted.is_empty() {
@@ -15467,28 +15675,7 @@ fn dispatch_mwnd_item_op(
                 .and_then(|v| v.as_str())
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()))
                 .unwrap_or("");
-            let overflow = if msg.is_empty() {
-                String::new()
-            } else {
-                let overflow = mwnd_append_styled_text(ctx, m, msg);
-                let accepted_len = msg.len().saturating_sub(overflow.len());
-                let accepted = &msg[..accepted_len];
-                if !accepted.is_empty() {
-                    syscom::append_current_save_message(ctx, accepted);
-                    m.msg_text.push_str(accepted);
-                    start_mwnd_auto_message(ctx, m);
-                    ctx.ui.append_message(accepted);
-                    msgbk_add_text(ctx, accepted);
-                    m.text_dirty = true;
-                    wait_after_mwnd_print_if_needed(ctx, m);
-                }
-                overflow
-            };
-            if prop_access::ret_form_is_string_opt(ret_form) {
-                ctx.stack.push(Value::Str(overflow));
-            } else {
-                push_ok(ctx, ret_form);
-            }
+            apply_mwnd_add_msg(ctx, m, msg, ret_form);
             true
         }
         MwndOpKind::AddMsgCheck => {
@@ -15561,27 +15748,11 @@ fn dispatch_mwnd_item_op(
             true
         }
         MwndOpKind::SetName => {
-            if !m.name_text.is_empty() {
-                push_ok(ctx, ret_form);
-                return true;
-            }
             let s = rhs
                 .and_then(|v| v.as_str())
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()))
                 .unwrap_or("");
-            super::syscom::reveal_config_voice_name(ctx, s);
-            let resolved_name = resolve_gameexe_namae(&ctx.tables, s);
-            let display_name = super::global::expand_name_flags(ctx, &resolved_name.display);
-            m.chara_color_mod = resolved_name.color_mod;
-            m.chara_moji_color = resolved_name.moji_color_no;
-            m.chara_shadow_color = resolved_name.shadow_color_no;
-            m.chara_fuchi_color = resolved_name.fuchi_color_no;
-            m.name_text = display_name.clone();
-            mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &display_name);
-            ctx.ui.set_name(display_name.clone());
-            if !display_name.is_empty() {
-                msgbk_add_name(ctx, &display_name);
-            }
+            apply_mwnd_name(ctx, m, mwnd_idx, s);
             push_ok(ctx, ret_form);
             true
         }
@@ -15602,7 +15773,7 @@ fn dispatch_mwnd_item_op(
             ctx.request_read_flag_no_for_mwnd(form_id, stage_idx, mwnd_idx);
             let mut choices = parse_mwnd_selection_args(script_args, rhs);
             for choice in &mut choices {
-                choice.text = super::global::expand_name_flags(ctx, &choice.text);
+                choice.text = ctx.expand_and_translate_text(&choice.text);
             }
             let cancel_enable = matches!(k, MwndOpKind::SelCancel | MwndOpKind::SelMsgCancel);
             let close_mwnd = matches!(k, MwndOpKind::Sel | MwndOpKind::SelCancel);
@@ -15648,7 +15819,7 @@ fn dispatch_mwnd_item_op(
                 .or_else(|| script_args.iter().find_map(|v| v.as_str()));
             if let Some(text) = s {
                 m.ruby_pending = Some(MwndRubyPendingState {
-                    text: super::global::expand_name_flags(ctx, text),
+                    text: ctx.expand_and_translate_text(text),
                     start_pos: None,
                 });
             } else {
@@ -15904,11 +16075,7 @@ fn dispatch_mwnd_item_op(
             true
         }
         MwndOpKind::ClearName => {
-            m.name_text.clear();
-            m.chara_color_mod = None;
-            m.chara_moji_color = None;
-            m.chara_shadow_color = None;
-            m.chara_fuchi_color = None;
+            clear_mwnd_name_state(ctx, m);
             push_ok(ctx, ret_form);
             true
         }
@@ -16536,5 +16703,655 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             }
             Ok(true)
         }
+    }
+}
+
+fn apply_mwnd_add_msg(
+    ctx: &mut CommandContext,
+    m: &mut MwndState,
+    raw_msg: &str,
+    ret_form: Option<i64>,
+) {
+    let msg = ctx.expand_and_translate_text(raw_msg);
+    let msg = msg.as_str();
+    let overflow = if msg.is_empty() {
+        String::new()
+    } else {
+        let overflow = mwnd_add_msg_inline_text(ctx, m, msg);
+        let accepted_len = msg.len().saturating_sub(overflow.len());
+        let accepted = &msg[..accepted_len];
+        if !accepted.is_empty() {
+            syscom::append_current_save_message(ctx, accepted);
+            m.msg_text.push_str(accepted);
+            start_mwnd_auto_message(ctx, m);
+            ctx.ui.append_message(accepted);
+            msgbk_add_text(ctx, accepted);
+            m.text_dirty = true;
+            wait_after_mwnd_print_if_needed(ctx, m);
+        }
+        overflow
+    };
+    if prop_access::ret_form_is_string_opt(ret_form) {
+        ctx.stack.push(Value::Str(overflow));
+    } else {
+        push_ok(ctx, ret_form);
+    }
+}
+
+#[cfg(test)]
+mod add_msg_hook_tests {
+    use super::*;
+
+    fn encode_rtxtthk1(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RTXTTHK1");
+        out.extend_from_slice(&1u32.to_le_bytes()); // version
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&0u32.to_le_bytes()); // speakers count
+        out.extend_from_slice(&0u32.to_le_bytes()); // by_id count
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes()); // by_text count
+        for (src, dst) in entries {
+            out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            out.extend_from_slice(src.as_bytes());
+            out.extend_from_slice(&(dst.len() as u32).to_le_bytes());
+            out.extend_from_slice(dst.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn mwnd_add_msg_expands_name_flags_and_applies_text_hook() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals
+            .str_lists
+            .entry(crate::runtime::forms::codes::ELM_GLOBAL_NAMAE_GLOBAL as u32)
+            .or_insert_with(|| vec![String::new(); 32])[0] = "太郎".to_string();
+        let hook_bytes = encode_rtxtthk1(&[("こんにちは、＊Ａ！", "你好，＊Ａ！")]);
+        ctx.text_hook = Some(std::sync::Arc::new(
+            game_fs::text_hook::TextHook::parse(&hook_bytes).unwrap(),
+        ));
+        let mut mwnd = MwndState::default();
+        mwnd.open = true;
+        apply_mwnd_add_msg(&mut ctx, &mut mwnd, "こんにちは、＊Ａ！", None);
+        assert_eq!(mwnd.msg_text, "你好，太郎！");
+    }
+}
+
+#[cfg(test)]
+mod mwnd_behavior_tests {
+    use super::*;
+    use crate::formats::gameexe::GameexeConfig;
+    use crate::runtime::tables::{MwndTemplate, NamaeEntry, WakuTemplate};
+
+    fn current_mwnd(ctx: &CommandContext) -> &MwndState {
+        let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
+        &ctx.globals.stage_forms[&form_id].mwnd_lists[&stage_idx][mwnd_idx]
+    }
+
+    fn dispatch_global_mwnd(ctx: &mut CommandContext, global_op: i32, args: &[Value]) {
+        assert!(dispatch_current_mwnd_global_op(ctx, global_op, args));
+    }
+
+    fn finish_wait_and_sync(ctx: &mut CommandContext) {
+        // First advance reveals text if not yet revealed; second consumes key wait.
+        ctx.ui.reveal_message_now();
+        ctx.wait.finish_message_reveal();
+        assert!(!ctx.advance_message_wait(true));
+        ctx.sync_mwnd_window_ui();
+    }
+
+    #[test]
+    fn novel_clear_accumulates_lines_without_blank_top_gap_and_keeps_ui_in_sync() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            novel_mode: 1,
+            name_disp_mode: 2,
+            moji_cnt: (32, 7),
+            moji_size: 35,
+            moji_space: (0, 14), // 49px line pitch
+            overflow_check_size: 0,
+            ..Default::default()
+        }];
+
+        // First block ends with PAGE (full clear on next block).
+        assert!(cd_name_current_mwnd(&mut ctx, "ゆめみ"));
+        assert!(cd_text_current_mwnd(&mut ctx, "「恭喜您！」", 0));
+        ctx.sync_mwnd_window_ui();
+        assert!(ctx.ui.name_text().is_none());
+        assert!(ctx.ui.mwnd.name.glyphs.is_empty());
+        assert_eq!(current_mwnd(&ctx).glyphs[0].y, 0);
+
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_PAGE, &[]);
+        finish_wait_and_sync(&mut ctx);
+
+        // Four r()-separated narration lines must accumulate cleanly at y=0, 49, 98, 147.
+        let lines = [
+            "「第一行台词」",
+            "第二行叙述。",
+            "第三行叙述。",
+            "第四行叙述。",
+        ];
+        for (idx, line) in lines.iter().enumerate() {
+            assert!(cd_text_current_mwnd(&mut ctx, line, (idx + 1) as i64));
+            ctx.sync_mwnd_window_ui();
+            let m = current_mwnd(&ctx);
+            let expected_y = (idx as i64) * 49;
+            // First line stays anchored at y=0 (no blank gap at top) and each
+            // newly appended line starts at idx * 49.
+            assert_eq!(m.glyphs[0].y, 0, "line 1 must remain at y=0 after line {idx}");
+            assert!(
+                m.glyphs.iter().any(|g| g.y == expected_y),
+                "line {idx} should place glyphs at y={expected_y}"
+            );
+            assert_eq!(ctx.ui.message_text(), Some(m.msg_text.as_str()));
+
+            if idx + 1 < lines.len() {
+                dispatch_global_mwnd(&mut ctx, constants::GLOBAL_R, &[]);
+                finish_wait_and_sync(&mut ctx);
+                let m_after = current_mwnd(&ctx);
+                assert_eq!(m_after.cursor_pos, (0, ((idx + 1) as i64) * 49));
+                assert_eq!(m_after.indent_pos, 0);
+                assert_eq!(m_after.indent_moji, None);
+                assert_eq!(m_after.indent_count, 0);
+                assert!(!m_after.indent);
+                assert!(m_after.line_head);
+                assert!(
+                    m_after.glyphs.iter().all(|g| g.appeared),
+                    "prior lines must stay appeared after novel_clear"
+                );
+                assert_eq!(ctx.ui.message_text(), Some(m_after.msg_text.as_str()));
+            }
+        }
+
+        let m = current_mwnd(&ctx);
+        assert_eq!(m.msg_text, lines.join("\n"));
+        assert_eq!(ctx.ui.message_text(), Some(m.msg_text.as_str()));
+        let expected_glyphs: usize = lines.iter().map(|s| s.chars().count()).sum();
+        assert_eq!(m.glyphs.len(), expected_glyphs);
+        assert_eq!(ctx.ui.mwnd.msg.glyphs.len(), expected_glyphs);
+    }
+
+    #[test]
+    fn novel_mode_r_overflow_switches_to_page_clear_when_overflow_check_size_triggers() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        // 3 lines of height 35 + 2*15 = 135 total height; overflow_check_size = 50 ->
+        // threshold is 85, so after line 1 (y=0 -> next y=50 < 85 -> novel_clear),
+        // after line 2 (y=50 -> next y=100 >= 85 -> full page clear!).
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            novel_mode: 1,
+            name_disp_mode: 2,
+            moji_cnt: (22, 3),
+            moji_size: 35,
+            moji_space: (0, 15),
+            overflow_check_size: 50,
+            ..Default::default()
+        }];
+
+        assert!(cd_text_current_mwnd(&mut ctx, "Line1", 0));
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_R, &[]);
+        assert_eq!(current_mwnd(&ctx).key_icon_mode, 0);
+        finish_wait_and_sync(&mut ctx);
+        assert!(!current_mwnd(&ctx).clear_ready);
+        assert_eq!(current_mwnd(&ctx).cursor_pos, (0, 50));
+
+        assert!(cd_text_current_mwnd(&mut ctx, "Line2", 1));
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_R, &[]);
+        // Prospective newline reaches y=100 >= 135 - 50 => page icon & full clear.
+        assert_eq!(current_mwnd(&ctx).key_icon_mode, 1);
+        finish_wait_and_sync(&mut ctx);
+        assert!(current_mwnd(&ctx).clear_ready);
+
+        // Next block clears cleanly back to y=0.
+        assert!(cd_text_current_mwnd(&mut ctx, "Line3", 2));
+        assert_eq!(current_mwnd(&ctx).msg_text, "Line3");
+        assert_eq!(current_mwnd(&ctx).glyphs[0].y, 0);
+    }
+
+    #[test]
+    fn name_disp_mode_0_bracket_and_clear_name_clear_name_glyphs() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            novel_mode: 0,
+            name_disp_mode: 0,
+            name_bracket: 1,
+            name_moji_size: 24,
+            name_waku_no: 0,
+            ..Default::default()
+        }];
+        ctx.tables.waku_templates = vec![WakuTemplate {
+            waku_file: "name_waku".to_string(),
+            ..Default::default()
+        }];
+        ctx.tables.namae_entries.push(NamaeEntry {
+            source: "ゆめみ".to_string(),
+            display: "ゆめみ".to_string(),
+            color_mod: 1,
+            moji_color_no: 5,
+            shadow_color_no: 6,
+            fuchi_color_no: 7,
+        });
+
+        assert!(cd_name_current_mwnd(&mut ctx, "ゆめみ"));
+        ctx.sync_mwnd_window_ui();
+        {
+            let m = current_mwnd(&ctx);
+            assert_eq!(m.name_text, "【ゆめみ】");
+            assert_eq!(m.name_glyphs.len(), 5);
+            assert_eq!(m.name_glyphs[0].ch, '【');
+            assert_eq!(m.name_glyphs[4].ch, '】');
+            assert_eq!(m.chara_moji_color, Some(5));
+        }
+        assert_eq!(ctx.ui.name_text(), Some("【ゆめみ】"));
+        assert_eq!(ctx.ui.mwnd.name.glyphs.len(), 5);
+
+        let msgbk = &ctx.globals.msgbk_forms[&ctx.ids.form_global_msgbk];
+        assert_eq!(msgbk.history[0].original_name, "ゆめみ");
+        assert_eq!(msgbk.history[0].disp_name, "【ゆめみ】");
+
+        // clear_mwnd_name_state (used by MwndOpKind::ClearName and
+        // clear_mwnd_message_block_now) must clear name_text, name_glyphs, and UI name state.
+        let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(&ctx);
+        with_stage_state(&mut ctx, form_id, |ctx, st| {
+            let m = &mut st.mwnd_lists.get_mut(&stage_idx).unwrap()[mwnd_idx];
+            clear_mwnd_name_state(ctx, m);
+            true
+        });
+        ctx.sync_mwnd_window_ui();
+        assert!(current_mwnd(&ctx).name_text.is_empty());
+        assert!(current_mwnd(&ctx).name_glyphs.is_empty());
+        assert!(ctx.ui.name_text().is_none());
+        assert!(ctx.ui.mwnd.name.glyphs.is_empty());
+
+        // Set name via MWND_NAMAE (opcode 62) then clear via PAGE + next narration.
+        with_stage_state(&mut ctx, form_id, |ctx, st| {
+            dispatch_mwnd_item_op(
+                ctx,
+                st,
+                form_id,
+                stage_idx,
+                mwnd_idx,
+                constants::MWND_NAMAE,
+                &[],
+                &[Value::Str("ゆめみ".to_string())],
+                None,
+                None,
+                None,
+            )
+        });
+        assert!(cd_text_current_mwnd(&mut ctx, "こんにちは", 0));
+        ctx.sync_mwnd_window_ui();
+        assert_eq!(ctx.ui.mwnd.name.glyphs.len(), 5);
+
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_PAGE, &[]);
+        finish_wait_and_sync(&mut ctx);
+        assert!(cd_text_current_mwnd(&mut ctx, "地の文", 1));
+        ctx.sync_mwnd_window_ui();
+        assert!(current_mwnd(&ctx).name_text.is_empty());
+        assert!(current_mwnd(&ctx).name_glyphs.is_empty());
+        assert!(ctx.ui.name_text().is_none());
+        assert!(ctx.ui.mwnd.name.glyphs.is_empty());
+    }
+
+    #[test]
+    fn name_disp_mode_1_and_novel_mode_0_override_render_inline_with_newline_and_talk_margin() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        // NOVEL_MODE=1 with NAME_DISP_MODE=0 must promote effective mode to 1 (inline).
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            novel_mode: 1,
+            name_disp_mode: 0,
+            name_bracket: 1,
+            name_newline: 1,
+            name_moji_size: 20,
+            moji_size: 30,
+            moji_space: (0, 10),
+            moji_cnt: (32, 10),
+            talk_margin: (12, 8, 0, 14),
+            ..Default::default()
+        }];
+        ctx.tables.namae_entries.push(NamaeEntry {
+            source: "A".to_string(),
+            display: "アリス".to_string(),
+            color_mod: 1,
+            moji_color_no: 4,
+            shadow_color_no: 1,
+            fuchi_color_no: 2,
+        });
+
+        // 1. Start with narration (cur_msg_type becomes 0).
+        assert!(cd_text_current_mwnd(&mut ctx, "地の文", 0));
+        assert_eq!(current_mwnd(&ctx).glyphs[0].y, 0);
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_R, &[]);
+        finish_wait_and_sync(&mut ctx);
+        // Cursor is at (0, 40) = 30 + 10.
+        assert_eq!(current_mwnd(&ctx).cursor_pos, (0, 40));
+
+        // 2. Talk block after narration: applies talk_margin.top (+8 -> y=48),
+        //    draws 【アリス】 inline at size=20 with chara color 4, then advances
+        //    line by name_moji_size + space_y (20 + 10 = 30 -> y=78) and sets x=talk_margin.left (12).
+        assert!(cd_name_current_mwnd(&mut ctx, "A"));
+        ctx.sync_mwnd_window_ui();
+        {
+            let m = current_mwnd(&ctx);
+            assert!(m.name_text.is_empty());
+            assert!(m.name_glyphs.is_empty());
+            assert!(ctx.ui.name_text().is_none());
+            assert!(ctx.ui.mwnd.name.glyphs.is_empty());
+            let name_glyph = m.glyphs.iter().find(|g| g.ch == '【').expect("inline bracket");
+            assert_eq!(name_glyph.y, 48);
+            assert_eq!(name_glyph.size, 20);
+            assert_eq!(name_glyph.moji_color_no, 4);
+            assert_eq!(m.cursor_pos, (12, 78));
+            assert!(m.line_head);
+        }
+
+        assert!(cd_text_current_mwnd(&mut ctx, "「おはよう」", 1));
+        {
+            let m = current_mwnd(&ctx);
+            let body_glyph = m.glyphs.iter().find(|g| g.ch == '「').expect("body glyph");
+            assert_eq!((body_glyph.x, body_glyph.y), (12, 78));
+            assert_eq!(body_glyph.size, 30);
+        }
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_R, &[]);
+        finish_wait_and_sync(&mut ctx);
+        // After r(): cursor advances by body line height (30 + 10 = 40 -> y=118).
+        assert_eq!(current_mwnd(&ctx).cursor_pos, (0, 118));
+
+        // 3. Narration after talk: applies talk_margin.bottom (+14 -> y=132).
+        assert!(cd_text_current_mwnd(&mut ctx, "再び地の文", 2));
+        let narr_glyph = current_mwnd(&ctx)
+            .glyphs
+            .iter()
+            .find(|g| g.ch == '再')
+            .expect("second narration glyph");
+        assert_eq!(narr_glyph.y, 132);
+    }
+
+    #[test]
+    fn name_disp_mode_2_hides_name_everywhere_and_respects_msgbk_override() {
+        // Case A: default MSGBK.NAME_DISP_MODE (-1) -> backlog omits disp_name for mode 2.
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            novel_mode: 1,
+            name_disp_mode: 2,
+            name_bracket: 1,
+            ..Default::default()
+        }];
+        ctx.tables.namae_entries.push(NamaeEntry {
+            source: "ゆめみ".to_string(),
+            display: "ゆめみ".to_string(),
+            color_mod: 1,
+            moji_color_no: 9,
+            shadow_color_no: 2,
+            fuchi_color_no: 3,
+        });
+
+        assert!(cd_name_current_mwnd(&mut ctx, "ゆめみ"));
+        assert!(cd_text_current_mwnd(&mut ctx, "「ようこそ」", 0));
+        ctx.sync_mwnd_window_ui();
+        {
+            let m = current_mwnd(&ctx);
+            assert!(m.name_text.is_empty());
+            assert!(m.name_glyphs.is_empty());
+            assert_eq!(m.msg_text, "「ようこそ」");
+            assert_eq!(m.chara_moji_color, Some(9));
+            assert_eq!(m.glyphs[0].moji_color_no, 9);
+        }
+        assert!(ctx.ui.name_text().is_none());
+        assert!(ctx.ui.mwnd.name.glyphs.is_empty());
+        let msgbk = &ctx.globals.msgbk_forms[&ctx.ids.form_global_msgbk];
+        assert!(msgbk.history[0].disp_name.is_empty());
+
+        // Case B: explicit MSGBK.NAME_DISP_MODE = 1 -> backlog records speaker name
+        // even when MWND.NAME_DISP_MODE = 2 hides it on screen.
+        let mut ctx_override = CommandContext::new(PathBuf::from("."));
+        ctx_override.tables.gameexe = Some(GameexeConfig::from_text(
+            "#MSGBK.NAME_DISP_MODE = 1\n#MSGBK.NAME_BRACKET = 1\n",
+        ));
+        ctx_override.tables.mwnd_templates = vec![MwndTemplate {
+            novel_mode: 1,
+            name_disp_mode: 2,
+            ..Default::default()
+        }];
+        assert!(cd_name_current_mwnd(&mut ctx_override, "ゆめみ"));
+        assert!(cd_text_current_mwnd(&mut ctx_override, "「ようこそ」", 0));
+        ctx_override.sync_mwnd_window_ui();
+        assert!(ctx_override.ui.name_text().is_none());
+        assert!(ctx_override.ui.mwnd.name.glyphs.is_empty());
+        let msgbk_ov = &ctx_override.globals.msgbk_forms[&ctx_override.ids.form_global_msgbk];
+        assert_eq!(msgbk_ov.history[0].original_name, "ゆめみ");
+        assert_eq!(msgbk_ov.history[0].disp_name, "【ゆめみ】");
+    }
+
+    #[test]
+    fn face_hide_name_hides_separate_name_window_projection_without_dropping_state() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            name_disp_mode: 0,
+            face_hide_name: 1,
+            name_waku_no: 0,
+            ..Default::default()
+        }];
+        ctx.tables.waku_templates = vec![WakuTemplate {
+            waku_file: "name_frame".to_string(),
+            ..Default::default()
+        }];
+
+        assert!(cd_name_current_mwnd(&mut ctx, "花子"));
+        ctx.sync_mwnd_window_ui();
+        assert_eq!(ctx.ui.name_text(), Some("花子"));
+        assert_eq!(ctx.ui.mwnd.name.glyphs.len(), 2);
+        assert!(ctx.ui.mwnd.name.waku_active);
+
+        // Setting a face hides the separate name window projection while keeping
+        // m.name_text and backlog intact.
+        dispatch_global_mwnd(
+            &mut ctx,
+            constants::GLOBAL_SET_FACE,
+            &[Value::Int(0), Value::Str("face01".to_string())],
+        );
+        ctx.sync_mwnd_window_ui();
+        assert_eq!(current_mwnd(&ctx).name_text, "花子");
+        assert!(ctx.ui.name_text().is_none());
+        assert!(ctx.ui.mwnd.name.glyphs.is_empty());
+        assert!(!ctx.ui.mwnd.name.waku_active);
+
+        // Clearing the face restores separate name window projection.
+        dispatch_global_mwnd(&mut ctx, constants::GLOBAL_CLEAR_FACE, &[]);
+        ctx.sync_mwnd_window_ui();
+        assert_eq!(ctx.ui.name_text(), Some("花子"));
+        assert_eq!(ctx.ui.mwnd.name.glyphs.len(), 2);
+        assert!(ctx.ui.mwnd.name.waku_active);
+    }
+
+    #[test]
+    fn msg_back_insert_nl_controls_backlog_newlines() {
+        // MSG_BACK_INSERT_NL = 0: NL/NLI do not insert newlines into backlog.
+        let mut ctx0 = CommandContext::new(PathBuf::from("."));
+        ctx0.tables.mwnd_templates = vec![MwndTemplate {
+            msg_back_insert_nl: 0,
+            ..Default::default()
+        }];
+        assert!(cd_text_current_mwnd(&mut ctx0, "A", 0));
+        dispatch_global_mwnd(&mut ctx0, constants::GLOBAL_NLI, &[]);
+        dispatch_global_mwnd(&mut ctx0, constants::GLOBAL_NL, &[]);
+        assert!(cd_text_current_mwnd(&mut ctx0, "B", 1));
+        let msgbk0 = &ctx0.globals.msgbk_forms[&ctx0.ids.form_global_msgbk];
+        assert_eq!(msgbk0.history[0].msg_str, "AB");
+
+        // MSG_BACK_INSERT_NL = 1: NL/NLI insert '\n' and '\u{0007}' into backlog.
+        let mut ctx1 = CommandContext::new(PathBuf::from("."));
+        ctx1.tables.mwnd_templates = vec![MwndTemplate {
+            msg_back_insert_nl: 1,
+            ..Default::default()
+        }];
+        assert!(cd_text_current_mwnd(&mut ctx1, "A", 0));
+        dispatch_global_mwnd(&mut ctx1, constants::GLOBAL_NLI, &[]);
+        dispatch_global_mwnd(&mut ctx1, constants::GLOBAL_NL, &[]);
+        assert!(cd_text_current_mwnd(&mut ctx1, "B", 1));
+        let msgbk1 = &ctx1.globals.msgbk_forms[&ctx1.ids.form_global_msgbk];
+        assert_eq!(msgbk1.history[0].msg_str, "A\n\u{0007}B");
+    }
+
+    #[test]
+    fn mwnd_template_parsed_vs_consumed_audit() {
+        // Exhaustive static-audit regression guard: every field parsed into
+        // MwndTemplate is explicitly destructured here (no `..` wildcard) so
+        // adding a new parsed MWND Gameexe field fails compilation until its
+        // runtime consumption in ensure_mwnd / MwndState is audited.
+        let gameexe_text = "\
+#MWND.CNT = 1
+#MWND.000.NOVEL_MODE = 1
+#MWND.000.EXTEND_TYPE = 1
+#MWND.000.WINDOW_POS = 11, 22
+#MWND.000.WINDOW_SIZE = 640, 200
+#MWND.000.MESSAGE_POS = 15, 25
+#MWND.000.MESSAGE_MARGIN = 1, 2, 3, 4
+#MWND.000.MOJI_CNT = 30, 6
+#MWND.000.MOJI_SIZE = 28
+#MWND.000.MOJI_SPACE = 2, 12
+#MWND.000.MOJI_COLOR = 3
+#MWND.000.SHADOW_COLOR = 4
+#MWND.000.FUCHI_COLOR = 5
+#MWND.000.RUBY_SIZE = 12
+#MWND.000.RUBY_SPACE = 3
+#MWND.000.WAKU_NO = 0
+#MWND.000.WAKU_POS = 7, 8
+#MWND.000.NAME_DISP_MODE = 1
+#MWND.000.NAME_NEWLINE = 1
+#MWND.000.NAME_BRACKET = 1
+#MWND.000.NAME_MOJI_SIZE = 22
+#MWND.000.NAME_MOJI_SPACE = 1, 9
+#MWND.000.NAME_MOJI_CNT = 14
+#MWND.000.NAME_WINDOW_POS = 33, -44
+#MWND.000.NAME_WINDOW_SIZE = 240, 56
+#MWND.000.NAME_MESSAGE_POS = 10, 12
+#MWND.000.NAME_MESSAGE_POS_REP = 4, -5
+#MWND.000.NAME_MESSAGE_MARGIN = 6, 7, 8, 9
+#MWND.000.NAME_EXTEND_TYPE = 1
+#MWND.000.NAME_WINDOW_ALIGN = 2
+#MWND.000.NAME_MOJI_COLOR = 6
+#MWND.000.NAME_SHADOW_COLOR = 7
+#MWND.000.NAME_FUCHI_COLOR = 8
+#MWND.000.NAME_WAKU_NO = 1
+#MWND.000.FACE_HIDE_NAME = 1
+#MWND.000.TALK_MARGIN = 11, 12, 13, 14
+#MWND.000.OVERFLOW_CHECK_SIZE = 90
+#MWND.000.MSG_BACK_INSERT_NL = 1
+#MWND.000.OPEN_ANIME_TYPE = 3
+#MWND.000.OPEN_ANIME_TIME = 250
+#MWND.000.CLOSE_ANIME_TYPE = 4
+#MWND.000.CLOSE_ANIME_TIME = 300
+#WAKU.CNT = 2
+#WAKU.000.WAKU_FILE = \"msg_waku\"
+#WAKU.001.WAKU_FILE = \"name_waku\"
+";
+        let cfg = GameexeConfig::from_text(gameexe_text);
+
+        let mut unknown = crate::runtime::unknown::UnknownOpRecorder::default();
+        let tables = crate::runtime::tables::AssetTables::load_with_gameexe(
+            Path::new("."),
+            Some(crate::runtime::tables::DecodedGameexe {
+                text: gameexe_text.to_string(),
+                cfg,
+                report: None,
+            }),
+            Vec::new(),
+            &mut unknown,
+        );
+        let t = tables.mwnd_templates[0].clone();
+        let MwndTemplate {
+            novel_mode,
+            extend_type,
+            window_pos,
+            window_size,
+            message_pos,
+            message_margin,
+            moji_cnt,
+            moji_size,
+            moji_space,
+            moji_color,
+            shadow_color,
+            fuchi_color,
+            ruby_size,
+            ruby_space,
+            waku_no,
+            waku_pos,
+            name_disp_mode,
+            name_newline,
+            name_bracket,
+            name_moji_size,
+            name_moji_space,
+            name_moji_cnt,
+            name_window_pos,
+            name_window_size,
+            name_msg_pos,
+            name_msg_pos_rep,
+            name_msg_margin,
+            name_extend_type,
+            name_window_align,
+            name_moji_color,
+            name_shadow_color,
+            name_fuchi_color,
+            name_waku_no,
+            face_hide_name,
+            talk_margin,
+            overflow_check_size,
+            msg_back_insert_nl,
+            open_anime_type,
+            open_anime_time,
+            close_anime_type,
+            close_anime_time,
+        } = t;
+
+        // Verified unused even in original SiglusEngine_SteamZH.exe (parsed at
+        // 0x66cf1a, never read at runtime).
+        assert_eq!(waku_pos, (7, 8));
+
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables = tables;
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 0, 0);
+        let m = &stage.mwnd_lists[&0][0];
+
+        assert_eq!(m.novel_mode, novel_mode);
+        assert_eq!(m.mwnd_extend_type, extend_type);
+        assert_eq!(m.window_pos, Some(window_pos));
+        assert_eq!(m.window_size, Some(window_size));
+        assert_eq!(m.message_pos, Some(message_pos));
+        assert_eq!(m.message_margin, Some(message_margin));
+        assert_eq!(m.window_moji_cnt, Some(moji_cnt));
+        assert_eq!(m.default_moji_size, moji_size);
+        assert_eq!(m.moji_space, Some(moji_space));
+        assert_eq!(m.default_moji_color, moji_color);
+        assert_eq!(m.default_shadow_color, shadow_color);
+        assert_eq!(m.default_fuchi_color, fuchi_color);
+        assert_eq!(m.ruby_size, ruby_size);
+        assert_eq!(m.ruby_space, ruby_space);
+        assert_eq!(m.msg_waku_no, Some(waku_no));
+        assert_eq!(m.name_disp_mode, name_disp_mode);
+        assert_eq!(m.name_newline, name_newline);
+        assert_eq!(m.name_bracket, name_bracket);
+        assert_eq!(m.name_moji_size, name_moji_size);
+        assert_eq!(m.name_moji_space, name_moji_space);
+        assert_eq!(m.name_moji_cnt, name_moji_cnt);
+        assert_eq!(m.name_window_pos, name_window_pos);
+        assert_eq!(m.name_window_size, name_window_size);
+        assert_eq!(m.name_message_pos, name_msg_pos);
+        assert_eq!(m.name_message_pos_rep, name_msg_pos_rep);
+        assert_eq!(m.name_message_margin, name_msg_margin);
+        assert_eq!(m.name_extend_type, name_extend_type);
+        assert_eq!(m.name_window_align, name_window_align);
+        assert_eq!(m.default_name_moji_color, name_moji_color);
+        assert_eq!(m.default_name_shadow_color, name_shadow_color);
+        assert_eq!(m.default_name_fuchi_color, name_fuchi_color);
+        assert_eq!(m.name_waku_no, Some(name_waku_no));
+        assert_eq!(m.face_hide_name, face_hide_name);
+        assert_eq!(m.talk_margin, talk_margin);
+        assert_eq!(m.overflow_check_size, overflow_check_size);
+        assert_eq!(m.msg_back_insert_nl, msg_back_insert_nl);
+        assert_eq!(m.open_anime_type, open_anime_type);
+        assert_eq!(m.open_anime_time, open_anime_time);
+        assert_eq!(m.close_anime_type, close_anime_type);
+        assert_eq!(m.close_anime_time, close_anime_time);
     }
 }

@@ -514,6 +514,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                     input.keys_pressed.remove(&code);
                 }
             }
+            machine.clear_frame_polls();
         }
         // GET_KEYTABLE_DATA / GET_KEYTABLE_REAL(buffer, code...): per key,
         // pressed since cleared / held now, into consecutive variables.
@@ -663,8 +664,14 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         350 => machine.store = i32::from(machine.sys.ctrl_key_skip),
         351 => machine.sys.ctrl_key_skip = true,
         352 => machine.sys.ctrl_key_skip = false,
-        353 => machine.store = i32::from(machine.sys.input.ctrl),
-        354 => machine.store = i32::from(machine.sys.input.shift),
+        353 => {
+            machine.store = i32::from(machine.sys.input.ctrl);
+            machine.note_frame_poll(i32::from(op.opcode));
+        }
+        354 => {
+            machine.store = i32::from(machine.sys.input.shift);
+            machine.note_frame_poll(i32::from(op.opcode));
+        }
         // PauseCursor(index)
         364 => machine.sys.key_cursor = machine.int_param(command, 0)?,
         // GetWindowPos(window, origin, x, y) / GetDefaultWindowPos

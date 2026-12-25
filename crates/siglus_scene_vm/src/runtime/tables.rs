@@ -470,58 +470,86 @@ impl Default for AssetTables {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedGameexe {
+    pub text: String,
+    pub cfg: GameexeConfig,
+    pub report: Option<GameexeDecodeReport>,
+}
+
+pub(crate) fn load_decoded_gameexe(project_dir: &Path) -> (Option<DecodedGameexe>, Vec<String>) {
+    let mut notes = Vec::new();
+    let gameexe_path = match crate::resource::find_initial_gameexe_path(project_dir) {
+        Ok(path) => path,
+        Err(_) => {
+            notes.push("gameexe.missing".to_string());
+            return (None, notes);
+        }
+    };
+
+    let raw = match crate::resource::read_file_bytes(&gameexe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            notes.push(format!("gameexe.read.failed:{e}"));
+            return (None, notes);
+        }
+    };
+
+    let (text, report): (String, Option<GameexeDecodeReport>) = if gameexe_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
+    {
+        match String::from_utf8(raw) {
+            Ok(text) => (text, None),
+            Err(e) => {
+                notes.push(format!("gameexe.ini.decode.failed:{e}"));
+                return (None, notes);
+            }
+        }
+    } else {
+        let opt = match load_gameexe_decode_options(project_dir) {
+            Ok(v) => v,
+            Err(e) => {
+                // Keep going with defaults.
+                notes.push(format!("gameexe.key_toml.invalid:{e}"));
+                GameexeDecodeOptions::default()
+            }
+        };
+
+        match decode_gameexe_dat_bytes(&raw, &opt) {
+            Ok((text, report)) => (text, Some(report)),
+            Err(e) => {
+                notes.push(format!("gameexe.decode.failed:{e}"));
+                return (None, notes);
+            }
+        }
+    };
+
+    let cfg = GameexeConfig::from_text(&text);
+    (Some(DecodedGameexe { text, cfg, report }), notes)
+}
+
 impl AssetTables {
     pub fn load(project_dir: &Path, unknown: &mut UnknownOpRecorder) -> Self {
+        let (decoded, notes) = load_decoded_gameexe(project_dir);
+        Self::load_with_gameexe(project_dir, decoded, notes, unknown)
+    }
+
+    pub(crate) fn load_with_gameexe(
+        project_dir: &Path,
+        decoded: Option<DecodedGameexe>,
+        notes: Vec<String>,
+        unknown: &mut UnknownOpRecorder,
+    ) -> Self {
         let mut out = Self::default();
-
-        let gameexe_path = match crate::resource::find_initial_gameexe_path(project_dir) {
-            Ok(path) => path,
-            Err(_) => {
-                unknown.record_note("gameexe.missing");
-                return out;
-            }
+        for note in notes {
+            unknown.record_note(&note);
+        }
+        let Some(DecodedGameexe { text, cfg, report }) = decoded else {
+            return out;
         };
 
-        let raw = match crate::resource::read_file_bytes(&gameexe_path) {
-            Ok(b) => b,
-            Err(e) => {
-                unknown.record_note(&format!("gameexe.read.failed:{e}"));
-                return out;
-            }
-        };
-
-        let (text, report): (String, Option<GameexeDecodeReport>) = if gameexe_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
-        {
-            match String::from_utf8(raw) {
-                Ok(text) => (text, None),
-                Err(e) => {
-                    unknown.record_note(&format!("gameexe.ini.decode.failed:{e}"));
-                    return out;
-                }
-            }
-        } else {
-            let opt = match load_gameexe_decode_options(project_dir) {
-                Ok(v) => v,
-                Err(e) => {
-                    // Keep going with defaults.
-                    unknown.record_note(&format!("gameexe.key_toml.invalid:{e}"));
-                    GameexeDecodeOptions::default()
-                }
-            };
-
-            match decode_gameexe_dat_bytes(&raw, &opt) {
-                Ok((text, report)) => (text, Some(report)),
-                Err(e) => {
-                    unknown.record_note(&format!("gameexe.decode.failed:{e}"));
-                    return out;
-                }
-            }
-        };
-
-        let cfg = GameexeConfig::from_text(&text);
         out.gameexe_report = report;
         out.button_se_templates = load_button_se_templates(&cfg);
         out.button_action_templates = load_button_action_templates(&cfg);

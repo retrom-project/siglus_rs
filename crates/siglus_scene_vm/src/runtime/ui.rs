@@ -549,10 +549,33 @@ pub struct UiRuntime {
 
 impl UiRuntime {
     pub(crate) fn with_layout_profile(profile: crate::text_layout::TextLayoutProfile) -> Self {
+        Self::with_font_cache(profile, FontCache::with_layout_profile(profile))
+    }
+
+    pub(crate) fn with_font_cache(
+        profile: crate::text_layout::TextLayoutProfile,
+        font_cache: FontCache,
+    ) -> Self {
         Self {
             layout_profile: profile,
-            font_cache: FontCache::with_layout_profile(profile),
+            font_cache,
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn take_font_cache(&mut self) -> FontCache {
+        let profile = self.font_cache.layout_profile();
+        std::mem::replace(&mut self.font_cache, FontCache::with_layout_profile(profile))
+    }
+
+    pub fn set_font_priority(&mut self, enabled: bool) {
+        if self.font_cache.font_priority() != enabled {
+            self.font_cache.set_font_priority(enabled);
+            self.mwnd.msg.text_dirty = true;
+            self.mwnd.name.text_dirty = true;
+        }
+        for child in self.mwnd_instances.values_mut() {
+            child.set_font_priority(enabled);
         }
     }
 
@@ -1076,6 +1099,19 @@ impl UiRuntime {
                         .filter(|c| c.cluster_start)
                         .count()
                 })
+        } else if self.mwnd.projection_active {
+            // Projected MWND glyphs count reveal_index over non-control glyphs
+            // only (newlines such as '\n' / '\u{0007}' emit no glyph). Counting
+            // control chars here would drift visible_chars ahead of glyph
+            // reveal_index across repeated NOVEL_MODE=1 r() lines.
+            self.mwnd
+                .msg
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .filter(|&c| !matches!(c, '\n' | '\r' | '\u{0007}'))
+                .count()
         } else {
             self.mwnd.msg.text.as_deref().unwrap_or("").chars().count()
         }
@@ -2416,8 +2452,11 @@ impl UiRuntime {
             if Some(key) == primary {
                 self.apply_mwnd_projection(&proj);
             } else {
+                let font_priority = self.font_cache.font_priority();
                 let child = self.mwnd_instances.entry(key).or_insert_with(|| {
-                    Box::new(UiRuntime::with_layout_profile(self.layout_profile))
+                    let mut child = UiRuntime::with_layout_profile(self.layout_profile);
+                    child.set_font_priority(font_priority);
+                    Box::new(child)
                 });
                 child.apply_mwnd_projection(&proj);
             }
@@ -3001,11 +3040,20 @@ impl UiRuntime {
     }
 
     pub fn clear_name(&mut self) {
-        if self.mwnd.name.text.is_none() && self.mwnd.name.glyphs.is_empty() {
+        let has_glyph_layers = self
+            .mwnd
+            .name
+            .glyph_layers
+            .iter()
+            .any(|runtime| runtime.source_index.is_some());
+        if self.mwnd.name.text.is_none() && self.mwnd.name.glyphs.is_empty() && !has_glyph_layers {
             return;
         }
         self.mwnd.name.text = None;
         self.mwnd.name.glyphs.clear();
+        for runtime in &mut self.mwnd.name.glyph_layers {
+            runtime.source_index = None;
+        }
         self.mwnd.name.text_dirty = true;
     }
 
