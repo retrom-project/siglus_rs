@@ -9976,7 +9976,12 @@ impl<'a> SceneVm<'a> {
         let (cnt_x, cnt_y) = m.window_moji_cnt.unwrap_or((0, 0));
         let (pos_x, pos_y) = m.message_pos.unwrap_or((0, 0));
         let (space_x, space_y) = m.moji_space.unwrap_or((-1, 10));
-        let (talk_l, talk_t, talk_r, talk_b) = m.message_margin.unwrap_or((0, 0, 0, 0));
+        let (talk_l, talk_t, talk_r, talk_b) = m.talk_margin;
+        let name_moji_size = if m.name_moji_size > 0 {
+            m.name_moji_size
+        } else {
+            m.default_moji_size
+        };
         for value in [
             cnt_x,
             cnt_y,
@@ -9992,8 +9997,8 @@ impl<'a> SceneVm<'a> {
             page.fuchi_color.unwrap_or(-1),
             m.ruby_size,
             m.ruby_space,
-            m.default_moji_size,
-            0,
+            name_moji_size,
+            m.name_newline,
             m.name_bracket,
             talk_l,
             talk_t,
@@ -10055,9 +10060,9 @@ impl<'a> SceneVm<'a> {
         let fuchi_color = rd.i32()? as i64;
         let ruby_size = rd.i32()? as i64;
         let ruby_space = rd.i32()? as i64;
-        let _name_moji_size = rd.i32()?;
-        let _name_newline = rd.i32()?;
-        let _name_bracket = rd.i32()?;
+        let name_moji_size = rd.i32()? as i64;
+        let name_newline = rd.i32()? as i64;
+        let name_bracket = rd.i32()? as i64;
         let talk_l = rd.i32()? as i64;
         let talk_t = rd.i32()? as i64;
         let talk_r = rd.i32()? as i64;
@@ -10065,7 +10070,12 @@ impl<'a> SceneVm<'a> {
         m.window_moji_cnt = Some((cnt_x, cnt_y));
         m.message_pos = Some((pos_x, pos_y));
         m.moji_space = Some((space_x, space_y));
-        m.message_margin = Some((talk_l, talk_t, talk_r, talk_b));
+        m.talk_margin = (talk_l, talk_t, talk_r, talk_b);
+        m.name_moji_size = name_moji_size.max(0);
+        m.name_newline = name_newline;
+        if name_bracket != 0 {
+            m.name_bracket = name_bracket;
+        }
         m.ruby_size = ruby_size;
         m.ruby_space = ruby_space;
 
@@ -10267,15 +10277,29 @@ impl<'a> SceneVm<'a> {
         m: &runtime::globals::MwndState,
     ) {
         w.push_i32(0);
-        let (space_x, space_y) = m.moji_space.unwrap_or((-1, 10));
+        let (space_x, space_y) = if m.initialized_from_gameexe {
+            m.name_moji_space
+        } else {
+            m.moji_space.unwrap_or((-1, 10))
+        };
+        let name_moji_size = if m.name_moji_size > 0 {
+            m.name_moji_size
+        } else {
+            m.default_moji_size
+        };
+        let name_moji_cnt = if m.name_moji_cnt > 0 {
+            m.name_moji_cnt
+        } else {
+            m.name_text.chars().count() as i64
+        };
         let (pos_x, pos_y) = m.name_message_pos;
         for value in [
             pos_x,
             pos_y,
-            m.default_moji_size,
+            name_moji_size,
             space_x,
             space_y,
-            m.name_text.chars().count() as i64,
+            name_moji_cnt,
             m.name_window_align,
             m.name_moji_color.unwrap_or(-1),
             m.name_shadow_color.unwrap_or(-1),
@@ -10307,10 +10331,15 @@ impl<'a> SceneVm<'a> {
         let _template_no = rd.i32()?;
         let pos_x = rd.i32()? as i64;
         let pos_y = rd.i32()? as i64;
-        let _size = rd.i32()?;
-        let _space_x = rd.i32()?;
-        let _space_y = rd.i32()?;
-        let _cnt = rd.i32()?;
+        let size = rd.i32()? as i64;
+        let space_x = rd.i32()? as i64;
+        let space_y = rd.i32()? as i64;
+        let cnt = rd.i32()? as i64;
+        if size > 0 {
+            m.name_moji_size = size;
+        }
+        m.name_moji_space = (space_x, space_y);
+        m.name_moji_cnt = cnt;
         m.name_window_align = rd.i32()? as i64;
         let name_moji_color = rd.i32()? as i64;
         let name_shadow_color = rd.i32()? as i64;
@@ -16831,5 +16860,60 @@ mod call_frame_save_metadata_tests {
                 .expect("iapp dummy str");
             assert_eq!(vm.pop_str().unwrap(), "");
         }
+    }
+
+    #[test]
+    fn mwnd_binary_save_roundtrip_preserves_name_newline_talk_margin_and_message_margin() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+
+        let vm = empty_test_vm();
+        let mut m = runtime::globals::MwndState::default();
+        m.initialized_from_gameexe = true;
+        m.open = true;
+        m.window_appear = true;
+        m.novel_mode = 1;
+        m.window_pos = Some((40, 480));
+        m.window_size = Some((1200, 220));
+        m.message_pos = Some((36, 24));
+        m.message_margin = Some((11, 22, 33, 44));
+        m.window_moji_cnt = Some((32, 7));
+        m.default_moji_size = 35;
+        m.moji_space = Some((0, 14));
+        m.name_disp_mode = 1;
+        m.name_newline = 1;
+        m.name_bracket = 1;
+        m.name_moji_size = 24;
+        m.name_moji_space = (2, 6);
+        m.name_moji_cnt = 12;
+        m.name_extend_type = 1;
+        m.name_window_align = 2;
+        m.name_window_pos = (15, -45);
+        m.name_window_size = (210, 52);
+        m.name_window_rect = (-210, 0, 0, 52);
+        m.name_message_pos = (10, 12);
+        m.name_message_pos_rep = (3, -4);
+        m.name_message_margin = (5, 6, 7, 8);
+        m.talk_margin = (14, 9, 3, 17);
+        m.overflow_check_size = 100;
+        m.face_hide_name = 1;
+
+        let mut w = OriginalStreamWriter::new();
+        vm.write_cpp_mwnd(&mut w, &m);
+        let bytes = w.into_inner();
+        let mut rd = OriginalStreamReader::new(&bytes);
+        let restored = SceneVm::read_cpp_mwnd(&mut rd).expect("read_cpp_mwnd");
+        assert!(rd.remaining().is_empty());
+
+        assert_eq!(restored.novel_mode, 1);
+        assert_eq!(restored.message_margin, Some((11, 22, 33, 44)));
+        assert_eq!(restored.talk_margin, (14, 9, 3, 17));
+        assert_eq!(restored.name_disp_mode, 1);
+        assert_eq!(restored.name_newline, 1);
+        assert_eq!(restored.name_bracket, 1);
+        assert_eq!(restored.name_moji_size, 24);
+        assert_eq!(restored.name_moji_space, (2, 6));
+        assert_eq!(restored.name_moji_cnt, 12);
+        assert_eq!(restored.overflow_check_size, 100);
+        assert_eq!(restored.face_hide_name, 1);
     }
 }

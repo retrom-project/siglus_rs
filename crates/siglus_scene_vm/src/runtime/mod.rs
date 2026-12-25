@@ -1478,7 +1478,7 @@ impl CommandContext {
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
-    fn advance_message_wait(&mut self, allow: bool) -> bool {
+    pub(crate) fn advance_message_wait(&mut self, allow: bool) -> bool {
         if !allow || !self.ui.mwnd.msg.waiting {
             return false;
         }
@@ -2060,7 +2060,7 @@ impl CommandContext {
             .collect()
     }
 
-    fn gameexe_i64_default(&self, key: &str, default: i64) -> i64 {
+    pub(crate) fn gameexe_i64_default(&self, key: &str, default: i64) -> i64 {
         self.gameexe_value(key)
             .and_then(Self::parse_first_i64)
             .unwrap_or(default)
@@ -7856,7 +7856,7 @@ impl CommandContext {
         handled
     }
 
-    fn sync_mwnd_window_ui(&mut self) {
+    pub(crate) fn sync_mwnd_window_ui(&mut self) {
         let focused = self.globals.focused_stage_mwnd;
         let wipe_active = self.globals.wipe.is_some();
         let color_table = &self.tables.color_table;
@@ -7972,6 +7972,21 @@ impl CommandContext {
                         best.map(|item| (item.file_name.as_str(), item.font_size))
                     };
 
+                    let effective_name_disp_mode = if m.novel_mode == 1 && m.name_disp_mode == 0 {
+                        1
+                    } else {
+                        m.name_disp_mode
+                    };
+                    let face_active = !m.face_file.is_empty()
+                        || m.face_list
+                            .iter()
+                            .any(|obj| obj.used && obj.object_type == 2);
+                    // C_elm_mwnd::disp (0x5b1e4e..0x5b1e9a): the separate name
+                    // window only renders in effective mode 0, and is hidden
+                    // while a face graphic is active if FACE_HIDE_NAME=1.
+                    let separate_name_visible = effective_name_disp_mode == 0
+                        && !(m.face_hide_name == 1 && face_active);
+
                     let projection = crate::runtime::ui::MwndProjectionState {
                         bg_file: (!m.waku_file.is_empty()).then(|| m.waku_file.clone()),
                         filter_file: (!m.filter_file.is_empty()).then(|| m.filter_file.clone()),
@@ -7987,7 +8002,11 @@ impl CommandContext {
                         name_filter_color: m.name_filter_color,
                         name_filter_config_color: m.name_filter_config_color,
                         name_filter_config_tr: m.name_filter_config_tr,
-                        name_waku_no: m.name_waku_no,
+                        name_waku_no: if separate_name_visible {
+                            m.name_waku_no
+                        } else {
+                            None
+                        },
                         face_file: (!m.face_file.is_empty()).then(|| m.face_file.clone()),
                         face_no: m.face_no,
                         rep_pos: m.rep_pos,
@@ -8035,7 +8054,11 @@ impl CommandContext {
                         slide_enabled: m.slide_msg,
                         slide_time: m.slide_time,
                         vertical_writing: m.vertical_writing,
-                        name_text: m.name_text.clone(),
+                        name_text: if separate_name_visible {
+                            m.name_text.clone()
+                        } else {
+                            String::new()
+                        },
                         name_extend_type: m.name_extend_type,
                         name_window_align: m.name_window_align,
                         name_window_pos: m.name_window_pos,
@@ -8044,40 +8067,43 @@ impl CommandContext {
                         name_message_pos: m.name_message_pos,
                         name_message_pos_rep: m.name_message_pos_rep,
                         name_message_margin: m.name_message_margin,
-                        name_glyphs: m
-                            .name_glyphs
-                            .iter()
-                            .map(|g| {
-                                let emoji = if g.moji_type == 0 {
-                                    None
-                                } else {
-                                    select_emoji(g.size.max(1))
-                                };
-                                crate::runtime::ui::MwndGlyphProjection {
-                                    moji_type: g.moji_type,
-                                    code: g.code,
-                                    ch: g.ch,
-                                    x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    size: g.size.max(1).min(i32::MAX as i64) as i32,
-                                    color: resolve_color(g.moji_color_no),
-                                    shadow_color: resolve_color(g.shadow_color_no),
-                                    fuchi_color: resolve_color(g.fuchi_color_no),
-                                    shadow_mode: font_shadow_mode,
-                                    shadow: draw_shadow,
-                                    fuchi: draw_fuchi,
-                                    bold: font_bold && g.moji_type == 0,
-                                    reveal_index: 0,
-                                    ruby: false,
-                                    appeared: true,
-                                    emoji_file: emoji.map(|(file, _)| file.to_string()),
-                                    emoji_font_size: emoji
-                                        .map(|(_, size)| size as i32)
-                                        .unwrap_or(0),
-                                    message_button: None,
-                                }
-                            })
-                            .collect(),
+                        name_glyphs: if separate_name_visible {
+                            m.name_glyphs
+                                .iter()
+                                .map(|g| {
+                                    let emoji = if g.moji_type == 0 {
+                                        None
+                                    } else {
+                                        select_emoji(g.size.max(1))
+                                    };
+                                    crate::runtime::ui::MwndGlyphProjection {
+                                        moji_type: g.moji_type,
+                                        code: g.code,
+                                        ch: g.ch,
+                                        x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                        y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                        size: g.size.max(1).min(i32::MAX as i64) as i32,
+                                        color: resolve_color(g.moji_color_no),
+                                        shadow_color: resolve_color(g.shadow_color_no),
+                                        fuchi_color: resolve_color(g.fuchi_color_no),
+                                        shadow_mode: font_shadow_mode,
+                                        shadow: draw_shadow,
+                                        fuchi: draw_fuchi,
+                                        bold: font_bold && g.moji_type == 0,
+                                        reveal_index: 0,
+                                        ruby: false,
+                                        appeared: true,
+                                        emoji_file: emoji.map(|(file, _)| file.to_string()),
+                                        emoji_font_size: emoji
+                                            .map(|(_, size)| size as i32)
+                                            .unwrap_or(0),
+                                        message_button: None,
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                         msg_text: {
                             let mut combined = m
                                 .message_pages

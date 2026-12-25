@@ -1099,6 +1099,19 @@ impl UiRuntime {
                         .filter(|c| c.cluster_start)
                         .count()
                 })
+        } else if self.mwnd.projection_active {
+            // Projected MWND glyphs count reveal_index over non-control glyphs
+            // only (newlines such as '\n' / '\u{0007}' emit no glyph). Counting
+            // control chars here would drift visible_chars ahead of glyph
+            // reveal_index across repeated NOVEL_MODE=1 r() lines.
+            self.mwnd
+                .msg
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .filter(|&c| !matches!(c, '\n' | '\r' | '\u{0007}'))
+                .count()
         } else {
             self.mwnd.msg.text.as_deref().unwrap_or("").chars().count()
         }
@@ -3027,11 +3040,20 @@ impl UiRuntime {
     }
 
     pub fn clear_name(&mut self) {
-        if self.mwnd.name.text.is_none() && self.mwnd.name.glyphs.is_empty() {
+        let has_glyph_layers = self
+            .mwnd
+            .name
+            .glyph_layers
+            .iter()
+            .any(|runtime| runtime.source_index.is_some());
+        if self.mwnd.name.text.is_none() && self.mwnd.name.glyphs.is_empty() && !has_glyph_layers {
             return;
         }
         self.mwnd.name.text = None;
         self.mwnd.name.glyphs.clear();
+        for runtime in &mut self.mwnd.name.glyph_layers {
+            runtime.source_index = None;
+        }
         self.mwnd.name.text_dirty = true;
     }
 

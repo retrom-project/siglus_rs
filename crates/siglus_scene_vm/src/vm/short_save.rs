@@ -339,7 +339,7 @@ impl<'a> SceneVm<'a> {
         m.window_moji_cnt = Some((cnt_x, cnt_y));
         m.message_pos = Some((pos_x, pos_y));
         m.moji_space = Some((space_x, space_y));
-        m.message_margin = Some((talk_l, talk_t, talk_r, talk_b));
+        m.talk_margin = (talk_l, talk_t, talk_r, talk_b);
         m.ruby_size = ruby_size;
         m.ruby_space = ruby_space;
 
