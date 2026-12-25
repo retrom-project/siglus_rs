@@ -440,14 +440,14 @@ impl FontCache {
         } else {
             let selected = files.iter().enumerate().find_map(|(file_index, file)| {
                 let faces = file.faces.get_or_init(|| {
-                    let Some((data, _)) = font_file_face(&file.path, "") else {
+                    let Some((data, _)) = font_file_face(&file.path, "", false) else {
                         return Vec::new();
                     };
                     (0..ttf_parser::fonts_in_collection(data).unwrap_or(1))
                         .filter_map(|index| {
-                            FontRef::try_from_slice_and_index(data, index)
-                                .ok()
-                                .map(FontArc::from)
+                            let mut font = FontRef::try_from_slice_and_index(data, index).ok()?;
+                            let _ = font.set_variation(b"wght", 400.0);
+                            Some(FontArc::from(font))
                         })
                         .collect()
                 });
@@ -487,11 +487,45 @@ impl FontCache {
         self.loaded_face_index = 0;
         self.requested_name = normalized.clone();
 
-        if self.font_priority && self.try_load_embedded_default_font() {
-            return true;
-        }
-
         let dirs = project_font_dirs(project_dir);
+
+        if self.font_priority {
+            // Preserve a game-bundled / named font when it natively covers all
+            // 24 canonical SC probe characters; otherwise prefer the embedded
+            // CJK font (Noto Sans SC) ahead of non-SC or subsetted game fonts.
+            // `fallback_files()` still places the embedded CJK font first so any
+            // rare glyph absent from a preserved game font resolves cleanly.
+            if !normalized.is_empty() {
+                for dir in &dirs {
+                    if self.load_named_from_font_dir_filtered(dir, &normalized, true) {
+                        return true;
+                    }
+                }
+            }
+            for dir in &dirs {
+                if self.load_from_font_dir_filtered(dir, true) {
+                    if !normalized.is_empty() {
+                        log_missing_configured_font_once(requested_name, self.loaded_from());
+                    }
+                    return true;
+                }
+            }
+            if self.try_load_embedded_default_font() {
+                return true;
+            }
+            if !normalized.is_empty() {
+                for path in platform_font_candidates_for_name(requested_name) {
+                    if self.try_load_font_file_named_filtered(&path, &normalized, true) {
+                        return true;
+                    }
+                }
+            }
+            for path in platform_font_candidates() {
+                if self.try_load_font_file_filtered(&path, true) {
+                    return true;
+                }
+            }
+        }
 
         // A configured face is resolved before generic fallback.  Local game
         // fonts are matched by file/family spelling, including the '@' prefix
@@ -548,6 +582,15 @@ impl FontCache {
     }
 
     fn load_named_from_font_dir(&mut self, font_dir: &Path, normalized_name: &str) -> bool {
+        self.load_named_from_font_dir_filtered(font_dir, normalized_name, false)
+    }
+
+    fn load_named_from_font_dir_filtered(
+        &mut self,
+        font_dir: &Path,
+        normalized_name: &str,
+        require_sc: bool,
+    ) -> bool {
         let Some(font_dir) = crate::resource::resolve_game_path(font_dir).ok().flatten() else {
             return false;
         };
@@ -580,10 +623,14 @@ impl FontCache {
         exact_file
             .into_iter()
             .chain(other)
-            .any(|path| self.try_load_font_file_named(&path, normalized_name))
+            .any(|path| self.try_load_font_file_named_filtered(&path, normalized_name, require_sc))
     }
 
     pub fn load_from_font_dir(&mut self, font_dir: &Path) -> bool {
+        self.load_from_font_dir_filtered(font_dir, false)
+    }
+
+    fn load_from_font_dir_filtered(&mut self, font_dir: &Path, require_sc: bool) -> bool {
         if self.font.is_some() {
             return true;
         }
@@ -604,7 +651,7 @@ impl FontCache {
         files.sort_by_key(|path| font_path_priority(path));
 
         for path in files {
-            if self.try_load_font_file(&path) {
+            if self.try_load_font_file_filtered(&path, require_sc) {
                 return true;
             }
         }
@@ -613,7 +660,8 @@ impl FontCache {
 
     fn install_font_face(&mut self, path: &Path, data: &'static [u8], face_index: u32) -> bool {
         match FontRef::try_from_slice_and_index(data, face_index) {
-            Ok(font) => {
+            Ok(mut font) => {
+                let _ = font.set_variation(b"wght", 400.0);
                 self.font = Some(FontArc::from(font));
                 self.loaded_from = Some(path.to_path_buf());
                 self.loaded_face_index = face_index;
@@ -624,26 +672,39 @@ impl FontCache {
     }
 
     fn try_load_font_file_named(&mut self, path: &Path, normalized_name: &str) -> bool {
+        self.try_load_font_file_named_filtered(path, normalized_name, false)
+    }
+
+    fn try_load_font_file_named_filtered(
+        &mut self,
+        path: &Path,
+        normalized_name: &str,
+        require_sc: bool,
+    ) -> bool {
         if self.font.is_some() {
             return true;
         }
         if !crate::resource::game_file_exists(path) || !is_supported_font_path(path) {
             return false;
         }
-        let Some((data, face_index)) = font_file_face(path, normalized_name) else {
+        let Some((data, face_index)) = font_file_face(path, normalized_name, require_sc) else {
             return false;
         };
         self.install_font_face(path, data, face_index)
     }
 
     fn try_load_font_file(&mut self, path: &Path) -> bool {
+        self.try_load_font_file_filtered(path, false)
+    }
+
+    fn try_load_font_file_filtered(&mut self, path: &Path, require_sc: bool) -> bool {
         if self.font.is_some() {
             return true;
         }
         if !crate::resource::game_file_exists(path) || !is_supported_font_path(path) {
             return false;
         }
-        let Some((data, face_index)) = font_file_face(path, "") else {
+        let Some((data, face_index)) = font_file_face(path, "", require_sc) else {
             return false;
         };
         self.install_font_face(path, data, face_index)
@@ -2583,10 +2644,11 @@ fn normalize_font_name_for_match(name: &str) -> String {
         .collect()
 }
 
-/// A font file seen by any `FontCache`: the normalized names of each face,
-/// and the file's bytes once a face of it is used.
+/// A font file seen by any `FontCache`: the normalized names and SC coverage
+/// probe result of each face, and the file's bytes once a face of it is used.
 struct FontFileInfo {
     face_names: Vec<Vec<String>>,
+    face_supports_sc: Vec<bool>,
     data: Option<&'static [u8]>,
 }
 
@@ -2599,12 +2661,23 @@ static FONT_FILES: OnceLock<Mutex<std::collections::HashMap<PathBuf, FontFileInf
     OnceLock::new();
 
 /// The data of the font file at `path` and its face matching
-/// `normalized_name` (the first face for an empty name).
-fn font_file_face(path: &Path, normalized_name: &str) -> Option<(&'static [u8], u32)> {
+/// `normalized_name` (the first matching face for an empty name). When
+/// `require_sc` is true, only faces covering [`game_fs::SC_COVERAGE_PROBE`]
+/// are accepted.
+fn font_file_face(
+    path: &Path,
+    normalized_name: &str,
+    require_sc: bool,
+) -> Option<(&'static [u8], u32)> {
     let files = FONT_FILES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut files = files.lock().ok()?;
     if let Some(info) = files.get_mut(path) {
-        let face_index = matching_face_in_names(&info.face_names, normalized_name)?;
+        let face_index = matching_face_in_names(
+            &info.face_names,
+            &info.face_supports_sc,
+            normalized_name,
+            require_sc,
+        )?;
         let data = match info.data {
             Some(data) => data,
             None => {
@@ -2620,49 +2693,89 @@ fn font_file_face(path: &Path, normalized_name: &str) -> Option<(&'static [u8], 
         return Some((data, face_index));
     }
     let bytes = crate::resource::read_file_bytes(path).ok()?;
-    let face_names = font_face_names(&bytes);
-    let face_index = matching_face_in_names(&face_names, normalized_name);
+    let (face_names, face_supports_sc) = font_face_metadata(&bytes);
+    let face_index = matching_face_in_names(
+        &face_names,
+        &face_supports_sc,
+        normalized_name,
+        require_sc,
+    );
     // Only files that are used are kept.
     let data = face_index.map(|_| &*Box::leak(bytes.into_boxed_slice()));
-    files.insert(path.to_path_buf(), FontFileInfo { face_names, data });
+    files.insert(
+        path.to_path_buf(),
+        FontFileInfo {
+            face_names,
+            face_supports_sc,
+            data,
+        },
+    );
     Some((data?, face_index?))
 }
 
 /// The normalized engine-visible names (family, full, typographic family,
-/// WWS family, PostScript) of every face in a font file or collection.
-fn font_face_names(bytes: &[u8]) -> Vec<Vec<String>> {
+/// WWS family, PostScript) and Simplified Chinese coverage probe result of
+/// every face in a font file or collection.
+fn font_face_metadata(bytes: &[u8]) -> (Vec<Vec<String>>, Vec<bool>) {
     let face_count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
-    (0..face_count)
-        .map(|face_index| {
-            let Ok(face) = ttf_parser::Face::parse(bytes, face_index) else {
-                return Vec::new();
-            };
-            face.names()
-                .into_iter()
-                .filter(|name| {
-                    matches!(
-                        name.name_id,
-                        ttf_parser::name::name_id::FAMILY
-                            | ttf_parser::name::name_id::FULL_NAME
-                            | ttf_parser::name::name_id::POST_SCRIPT_NAME
-                            | ttf_parser::name::name_id::TYPOGRAPHIC_FAMILY
-                            | ttf_parser::name::name_id::WWS_FAMILY
-                            | ttf_parser::name::name_id::COMPATIBLE_FULL
-                    )
-                })
-                .filter_map(|name| name.to_string())
-                .map(|value| normalize_font_name_for_match(value.trim_start_matches('@')))
-                .collect()
-        })
-        .collect()
+    let mut all_names = Vec::with_capacity(face_count as usize);
+    let mut all_sc = Vec::with_capacity(face_count as usize);
+    for face_index in 0..face_count {
+        let Ok(face) = ttf_parser::Face::parse(bytes, face_index) else {
+            all_names.push(Vec::new());
+            all_sc.push(false);
+            continue;
+        };
+        let names = face
+            .names()
+            .into_iter()
+            .filter(|name| {
+                matches!(
+                    name.name_id,
+                    ttf_parser::name::name_id::FAMILY
+                        | ttf_parser::name::name_id::FULL_NAME
+                        | ttf_parser::name::name_id::POST_SCRIPT_NAME
+                        | ttf_parser::name::name_id::TYPOGRAPHIC_FAMILY
+                        | ttf_parser::name::name_id::WWS_FAMILY
+                        | ttf_parser::name::name_id::COMPATIBLE_FULL
+                )
+            })
+            .filter_map(|name| name.to_string())
+            .map(|value| normalize_font_name_for_match(value.trim_start_matches('@')))
+            .collect();
+        let supports_sc =
+            game_fs::font_supports_sc(|ch| face.glyph_index(ch).is_some_and(|id| id.0 != 0));
+        all_names.push(names);
+        all_sc.push(supports_sc);
+    }
+    (all_names, all_sc)
 }
 
-fn matching_face_in_names(face_names: &[Vec<String>], normalized_name: &str) -> Option<u32> {
+#[cfg(test)]
+fn font_face_names(bytes: &[u8]) -> Vec<Vec<String>> {
+    font_face_metadata(bytes).0
+}
+
+fn matching_face_in_names(
+    face_names: &[Vec<String>],
+    face_supports_sc: &[bool],
+    normalized_name: &str,
+    require_sc: bool,
+) -> Option<u32> {
     if normalized_name.is_empty() {
-        return Some(0);
+        if !require_sc {
+            return Some(0);
+        }
+        return face_supports_sc
+            .iter()
+            .position(|&ok| ok)
+            .map(|index| index as u32);
     }
     let mut partial_match = None;
     for (face_index, names) in face_names.iter().enumerate() {
+        if require_sc && !face_supports_sc.get(face_index).copied().unwrap_or(false) {
+            continue;
+        }
         let face_index = face_index as u32;
         for key in names {
             if key == normalized_name {
@@ -3040,12 +3153,16 @@ mod fallback_tests {
 
     impl FontProject {
         fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("siglus-font-{}-{stamp}", std::process::id()));
+            let root = std::env::temp_dir().join(format!(
+                "siglus-font-{}-{stamp}-{seq}",
+                std::process::id()
+            ));
             std::fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -3353,6 +3470,172 @@ mod fallback_tests {
         cache.set_font_priority(false);
         assert!(cache.load_for_project_named(&project.0, ""));
         assert_eq!(cache.loaded_from(), Some(project_font.as_path()));
+    }
+
+    fn font_bytes_with_subset_cmap(chars: &str) -> Vec<u8> {
+        let full = FontArc::from(FontRef::try_from_slice(DEFAULT_FONT_BYTES).unwrap());
+        let mut codepoints: Vec<u32> = chars
+            .chars()
+            .filter(|&ch| full.glyph_id(ch).0 != 0)
+            .map(u32::from)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        codepoints.sort_unstable();
+
+        let mut cmap = Vec::new();
+        for value in [0u16, 1, 3, 10] {
+            cmap.extend_from_slice(&value.to_be_bytes());
+        }
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        let sub_len = 16u32 + (codepoints.len() as u32) * 12;
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(codepoints.len() as u32).to_be_bytes());
+        for cp in codepoints {
+            let ch = char::from_u32(cp).unwrap();
+            let gid = full.glyph_id(ch).0 as u32;
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&gid.to_be_bytes());
+        }
+
+        let mut bytes = DEFAULT_FONT_BYTES.to_vec();
+        let count = u16::from_be_bytes(bytes[4..6].try_into().unwrap()) as usize;
+        let record = (0..count)
+            .map(|i| 12 + i * 16)
+            .find(|&at| &bytes[at..at + 4] == b"cmap")
+            .unwrap();
+        let offset =
+            u32::from_be_bytes(bytes[record + 8..record + 12].try_into().unwrap()) as usize;
+        let orig_len =
+            u32::from_be_bytes(bytes[record + 12..record + 16].try_into().unwrap()) as usize;
+        assert!(cmap.len() <= orig_len);
+        bytes[offset..offset + cmap.len()].copy_from_slice(&cmap);
+        bytes[record + 12..record + 16].copy_from_slice(&(cmap.len() as u32).to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn font_priority_probes_sc_coverage_and_renders_anomaly_strings_without_tofu() {
+        const ANOMALY_STRINGS: &[&str] = &[
+            "鲷鱼烧",
+            "邋遢",
+            "「…欢迎光临星象馆」",
+            "『你从以前起就有一位未婚妻。』",
+            "【Retrom外置简中】",
+        ];
+
+        let assert_anomaly_renders = |cache: &FontCache| {
+            let resolved = cache.resolved_fonts().expect("loaded font");
+            for text in ANOMALY_STRINGS {
+                for ch in text.chars() {
+                    let face = resolved.for_char(ch);
+                    assert_ne!(
+                        face.glyph_id(ch).0,
+                        0,
+                        "tofu/zero glyph for {ch:?} (U+{:04X}) in {text:?}",
+                        ch as u32
+                    );
+                }
+                let img = cache
+                    .render_mwnd_text_rgba(text, 24.0, 640, 64, Some((0, 6)))
+                    .unwrap_or_else(|| panic!("failed to render {text:?}"));
+                let inked_pixels = img.rgba.chunks_exact(4).filter(|px| px[3] > 0).count();
+                assert!(inked_pixels > 0, "no inked pixels rendered for {text:?}");
+            }
+        };
+
+        let probe_str: String = game_fs::SC_COVERAGE_PROBE.iter().collect();
+        // Full SC game font (covers all 24 probe chars + some text, but deliberately
+        // omits 「…欢迎光临星象馆」 to also exercise embedded CJK fallback!).
+        let full_sc_bytes = font_bytes_with_subset_cmap(&format!(
+            "A{probe_str}鱼烧『你从以前起就有一位未婚妻。』"
+        ));
+        // Subsetted SC game font: covers common SC probe chars + 鱼烧, missing 鲷/邋/遢.
+        let subset_str: String = game_fs::SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .filter(|&ch| ch != '鲷' && ch != '邋' && ch != '遢')
+            .collect();
+        let subset_sc_bytes = font_bytes_with_subset_cmap(&format!("A{subset_str}鱼烧"));
+        // Non-SC (JP-only) game font.
+        let jp_only_bytes = font_bytes_with_subset_cmap("A日本語あいうえお漢字");
+
+        // (a) Full-SC game font is preserved as primary under font_priority=true,
+        // and embedded Noto Sans SC stays first in fallback_files() for rare/missing chars.
+        let project_full = FontProject::new();
+        let full_path = project_full.write("font", "game_sc.ttf", &full_sc_bytes);
+        let mut cache = FontCache::new();
+        cache.set_font_priority(true);
+        assert!(cache.load_for_project_named(&project_full.0, "ＭＳ ゴシック"));
+        assert_eq!(cache.loaded_from(), Some(full_path.as_path()));
+        assert_eq!(
+            cache.fallback_files().first().map(|f| f.path.as_path()),
+            Some(Path::new("embedded:default-font"))
+        );
+        assert_anomaly_renders(&cache);
+
+        // (b) Subsetted SC game font (missing 鲷/邋/遢) is rejected -> switches to embedded CJK.
+        let project_subset = FontProject::new();
+        let _subset_path = project_subset.write("font", "subset_sc.ttf", &subset_sc_bytes);
+        let mut cache_subset = FontCache::new();
+        cache_subset.set_font_priority(true);
+        assert!(cache_subset.load_for_project_named(&project_subset.0, ""));
+        assert!(
+            cache_subset
+                .loaded_from()
+                .unwrap()
+                .ends_with(embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap())
+        );
+        assert_anomaly_renders(&cache_subset);
+
+        // (c) Non-SC (JP-only) game font is rejected -> switches to embedded CJK.
+        let project_jp = FontProject::new();
+        let _jp_path = project_jp.write("dat", "jp_only.ttf", &jp_only_bytes);
+        let mut cache_jp = FontCache::new();
+        cache_jp.set_font_priority(true);
+        assert!(cache_jp.load_for_project_named(&project_jp.0, ""));
+        assert!(
+            cache_jp
+                .loaded_from()
+                .unwrap()
+                .ends_with(embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap())
+        );
+        assert_anomaly_renders(&cache_jp);
+
+        // (d) Subsetted/JP font placed ahead of a full-SC font -> skips subsetted and preserves full-SC.
+        let project_mixed = FontProject::new();
+        project_mixed.write("font", "00_subset.ttf", &subset_sc_bytes);
+        let mixed_full = project_mixed.write("dat", "01_full_sc.ttf", &full_sc_bytes);
+        let mut cache_mixed = FontCache::new();
+        cache_mixed.set_font_priority(true);
+        assert!(cache_mixed.load_for_project_named(&project_mixed.0, ""));
+        assert_eq!(cache_mixed.loaded_from(), Some(mixed_full.as_path()));
+        assert_anomaly_renders(&cache_mixed);
+
+        // (e) Explicitly named lookup under font_priority=true:
+        // a named full-SC font is preserved, whereas a named subsetted SC font is still rejected.
+        let family = font_face_names(&full_sc_bytes)[0][0].clone();
+        assert!(!family.is_empty());
+        let mut cache_named_full = FontCache::new();
+        cache_named_full.set_font_priority(true);
+        assert!(cache_named_full.load_for_project_named(&project_full.0, &family));
+        assert_eq!(cache_named_full.loaded_from(), Some(full_path.as_path()));
+        assert_anomaly_renders(&cache_named_full);
+
+        let mut cache_named_subset = FontCache::new();
+        cache_named_subset.set_font_priority(true);
+        assert!(cache_named_subset.load_for_project_named(&project_subset.0, &family));
+        assert!(
+            cache_named_subset
+                .loaded_from()
+                .unwrap()
+                .ends_with(embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap())
+        );
+        assert_anomaly_renders(&cache_named_subset);
     }
 }
 

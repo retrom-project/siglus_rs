@@ -517,6 +517,20 @@ pub fn text_hook() -> Option<std::sync::Arc<text_hook::TextHook>> {
     }
 }
 
+/// Canonical 24-character Simplified Chinese coverage probe used to decide
+/// whether a game-bundled or overlay font natively covers Simplified Chinese
+/// under `font_priority`.
+pub const SC_COVERAGE_PROBE: &[char] = &[
+    '这', '们', '说', '没', '对', '让', '还', '进',
+    '给', '过', '会', '来', '着', '里', '么', '为',
+    '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
+];
+
+/// Returns `true` when every character in [`SC_COVERAGE_PROBE`] has a glyph.
+pub fn font_supports_sc(mut has_glyph: impl FnMut(char) -> bool) -> bool {
+    SC_COVERAGE_PROBE.iter().all(|&ch| has_glyph(ch))
+}
+
 /// Whether the installed text hook requests CJK font priority.
 pub fn text_hook_font_priority() -> bool {
     text_hook().is_some_and(|hook| hook.font_priority())
@@ -663,5 +677,16 @@ mod tests {
         // Negative seek errors cleanly.
         assert!(reader.seek(SeekFrom::Start(0)).is_ok());
         assert!(reader.seek(SeekFrom::Current(-1)).is_err());
+    }
+
+    #[test]
+    fn sc_coverage_probe_requires_all_24_canonical_characters() {
+        assert_eq!(SC_COVERAGE_PROBE.len(), 24);
+        assert!(font_supports_sc(|ch| SC_COVERAGE_PROBE.contains(&ch)));
+        for missing in ['鲷', '邋', '遢', '骤', '这'] {
+            assert!(!font_supports_sc(|ch| {
+                ch != missing && SC_COVERAGE_PROBE.contains(&ch)
+            }));
+        }
     }
 }
