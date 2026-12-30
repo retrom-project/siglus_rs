@@ -484,6 +484,8 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 
 static HOST_FONTS: std::sync::Mutex<Vec<std::sync::Arc<Vec<u8>>>> =
     std::sync::Mutex::new(Vec::new());
+static DEFAULT_HOST_FONT: std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>> =
+    std::sync::Mutex::new(None);
 static STATIC_HOST_FONTS: std::sync::Mutex<Vec<&'static [u8]>> =
     std::sync::Mutex::new(Vec::new());
 static TEXT_HOOK: std::sync::Mutex<Option<std::sync::Arc<text_hook::TextHook>>> =
@@ -575,6 +577,34 @@ pub fn add_host_font_path(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn clear_host_fonts() {
     if let Ok(mut fonts) = HOST_FONTS.lock() {
         fonts.clear();
+    }
+}
+
+/// Registers a host-provided default fallback font (used by browser builds that
+/// strip the compile-time embedded font from the Wasm binary). This font sits in
+/// the fallback tier below explicit overlay and game-bundled fonts, rather than
+/// overriding game-bundled faces like [`add_host_font`].
+pub fn set_default_host_font(bytes: Vec<u8>) {
+    let slot = Some(std::sync::Arc::new(bytes));
+    match DEFAULT_HOST_FONT.lock() {
+        Ok(mut current) => *current = slot,
+        Err(poisoned) => *poisoned.into_inner() = slot,
+    }
+}
+
+/// Clears any host-provided default fallback font so fonts never leak across sessions.
+pub fn clear_default_host_font() {
+    match DEFAULT_HOST_FONT.lock() {
+        Ok(mut current) => *current = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
+/// Returns the currently installed host-provided default fallback font, if any.
+pub fn default_host_font() -> Option<std::sync::Arc<Vec<u8>>> {
+    match DEFAULT_HOST_FONT.lock() {
+        Ok(current) => current.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 
@@ -688,5 +718,37 @@ mod tests {
                 ch != missing && SC_COVERAGE_PROBE.contains(&ch)
             }));
         }
+    }
+
+    #[test]
+    fn default_host_font_round_trips_independently_of_overlay_host_fonts() {
+        clear_default_host_font();
+        clear_host_fonts();
+        assert!(default_host_font().is_none());
+
+        set_default_host_font(b"OTTO-default".to_vec());
+        add_host_font(b"overlay-font".to_vec());
+        assert_eq!(
+            default_host_font().as_deref().map(Vec::as_slice),
+            Some(b"OTTO-default".as_slice())
+        );
+        assert_eq!(host_fonts().len(), 1);
+
+        // Clearing overlay host fonts must not clear the default fallback font.
+        clear_host_fonts();
+        assert!(host_fonts().is_empty());
+        assert_eq!(
+            default_host_font().as_deref().map(Vec::as_slice),
+            Some(b"OTTO-default".as_slice())
+        );
+
+        // Replacing and clearing the default host font updates the slot cleanly.
+        set_default_host_font(b"OTTO-pan-cjk".to_vec());
+        assert_eq!(
+            default_host_font().as_deref().map(Vec::as_slice),
+            Some(b"OTTO-pan-cjk".as_slice())
+        );
+        clear_default_host_font();
+        assert!(default_host_font().is_none());
     }
 }

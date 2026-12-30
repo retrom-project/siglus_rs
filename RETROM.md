@@ -46,13 +46,17 @@ owner. Asset-free VM regressions cover native command bytecode, distinct stage
 sizes, list resizing, nested objects, legacy chains and private-menu isolation.
 
 The unified browser candidate is built from `game_launcher` so SiglusEngine,
-RealLive and AVG32 share one `siglus.mjs` + `siglus_bg.wasm` release and the
-single compile-time embedded OFL Noto Sans SC font under `adapterAbi:
-"siglus-host-v1"`. `game_fs`, `avg32` and `reallive` use bounded JSPI Range
-reads (`siglusReadFileRange` / `siglusFileSize`), host-driven virtual clocks
-for clean pause/resume, browser-safe stepped MPEG decoding for RealLive movies,
-in-canvas dialogs/menus/inputs with zero native browser popups, and native
-`GAME_SAVE` persistence.
+RealLive and AVG32 share one `siglus.mjs` + `siglus_bg.wasm` release under
+`adapterAbi: "siglus-host-v1"`. Browser `wasm32-unknown-unknown` builds omit the
+compile-time embedded font from `siglus_bg.wasm` and accept a host-provided
+shared CJK fallback font (TTF/OTF/TTC) via `options.fontURL` / `options.loadFont`
+(`retrom_set_default_font` / `retrom_clear_default_font`), while native/desktop
+builds and native tests retain the compile-time embedded OFL Noto Sans SC font.
+`game_fs`, `avg32` and `reallive` use bounded JSPI Range reads
+(`siglusReadFileRange` / `siglusFileSize`), host-driven virtual clocks for clean
+pause/resume, browser-safe stepped MPEG decoding for RealLive movies, in-canvas
+dialogs/menus/inputs with zero native browser popups, and native `GAME_SAVE`
+persistence.
 
 ## Build and test
 

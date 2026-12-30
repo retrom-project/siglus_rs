@@ -33,6 +33,7 @@ async function fixture(failure, hooks = {}, extraEnv = {}) {
     failure, hooks, calls, languageCodes, writtenFiles, memory, drawn, extraEnv,
     window: target,
     document: docTarget,
+    ...(extraEnv.fetch ? {fetch: extraEnv.fetch} : {}),
     ...(extraEnv.Worker ? {Worker: extraEnv.Worker} : {}),
     ...(extraEnv.indexedDB ? {indexedDB: extraEnv.indexedDB} : {}),
     ...(extraEnv.crypto ? {crypto: extraEnv.crypto} : {}),
@@ -52,6 +53,11 @@ async function fixture(failure, hooks = {}, extraEnv = {}) {
     export function retrom_resource_key(game, scene) {
       calls.push("resource_key:main");
       return extraEnv.resourceKeyFn ? extraEnv.resourceKeyFn(game, scene) : "override_string_encryption = \\"mdl\\"\\n";
+    }
+    export function retrom_clear_default_font() {calls.push("defaultFont:clear");}
+    export function retrom_set_default_font(bytes) {
+      if (failure === "defaultFont") throw Error("invalid default font bytes");
+      calls.push("defaultFont:set:" + bytes.length);
     }
     export function retrom_clear_text_hook() {calls.push("hook:clear");}
     export function retrom_set_text_hook(bytes) {
@@ -292,7 +298,8 @@ test("framebuffer bridge forwards overlayRoots and registers overlayFontPath bef
     overlayFontPath: ".retrom/patches/cn/patch.ttf",
     readFile: async (_path, _off, len) => new Uint8Array(len).fill(7),
   });
-  assert.deepEqual(f.calls.slice(0, 5), [
+  assert.deepEqual(f.calls.slice(0, 6), [
+    "defaultFont:clear",
     "hook:clear",
     'view:[".retrom/patches/cn"]',
     "fonts:clear",
@@ -305,25 +312,94 @@ test("framebuffer bridge forwards overlayRoots and registers overlayFontPath bef
 test("bridge clears text hook by default and forwards Uint8Array or ArrayBuffer before engine creation", async () => {
   const f = await fixture();
   const s1 = await f.create();
-  assert.equal(f.calls[0], "hook:clear");
+  assert.deepEqual(f.calls.slice(0, 2), ["defaultFont:clear", "hook:clear"]);
   assert.ok(!f.calls.some(c => c.startsWith("hook:set:")));
   await s1.close();
 
   f.calls.length = 0;
   const s2 = await f.create({textHook: new Uint8Array([1, 2, 3, 4])});
-  assert.deepEqual(f.calls.slice(0, 2), ["hook:clear", "hook:set:4"]);
+  assert.deepEqual(f.calls.slice(0, 3), ["defaultFont:clear", "hook:clear", "hook:set:4"]);
   await s2.close();
 
   f.calls.length = 0;
   const ab = new ArrayBuffer(8);
   const s3 = await f.create({engine: "reallive", nls: "auto", language: undefined, textHook: ab});
-  assert.deepEqual(f.calls.slice(0, 2), ["hook:clear", "hook:set:8"]);
+  assert.deepEqual(f.calls.slice(0, 3), ["defaultFont:clear", "hook:clear", "hook:set:8"]);
   assert.ok(f.calls.indexOf("hook:set:8") < f.calls.indexOf("fb:create:reallive:auto"));
   await s3.close();
 
   const fBad = await fixture();
   await assert.rejects(fBad.create({textHook: new Uint8Array(0)}), /SIGLUS_TEXT_HOOK_INVALID/);
   await assert.rejects(fBad.create({textHook: "bad"}), /SIGLUS_TEXT_HOOK_INVALID/);
+});
+
+test("bridge loads host default font via fontURL or loadFont before creating Siglus, RealLive, or AVG32", async () => {
+  const fetched = [];
+  const mockFetch = async url => {
+    fetched.push(url);
+    if (url.includes("missing")) return {ok: false, status: 404, async arrayBuffer() {return new ArrayBuffer(0);}};
+    if (url.includes("empty")) return {ok: true, status: 200, async arrayBuffer() {return new ArrayBuffer(0);}};
+    return {ok: true, status: 200, async arrayBuffer() {return new Uint8Array([0x4f, 0x54, 0x54, 0x4f, 1, 2]).buffer;}};
+  };
+
+  // 1) Siglus via fontURL.
+  const f1 = await fixture(undefined, {}, {fetch: mockFetch});
+  const s1 = await f1.create({engine: "siglus", language: "original", fontURL: "blob:https://retrom.test/cjk-font.otf"});
+  assert.deepEqual(fetched, ["blob:https://retrom.test/cjk-font.otf"]);
+  assert.deepEqual(f1.calls.slice(0, 3), ["defaultFont:clear", "defaultFont:set:6", "hook:clear"]);
+  await s1.close();
+
+  // 2) RealLive via fontURL + overlayFontPath keeps default font and overlay font distinct.
+  const f2 = await fixture(undefined, {}, {fetch: mockFetch});
+  const s2 = await f2.create({
+    engine: "reallive",
+    nls: "gbk",
+    language: undefined,
+    fontURL: "blob:https://retrom.test/pan-cjk.ttf",
+    files: [{path: ".retrom/patches/cn/patch.ttf", sizeBytes: 12}],
+    overlayRoots: [".retrom/patches/cn"],
+    overlayFontPath: ".retrom/patches/cn/patch.ttf",
+    readFile: async (_path, _off, len) => new Uint8Array(len).fill(7),
+  });
+  assert.deepEqual(f2.calls.slice(0, 7), [
+    "defaultFont:clear",
+    "defaultFont:set:6",
+    "hook:clear",
+    'view:[".retrom/patches/cn"]',
+    "fonts:clear",
+    "fonts:add:12",
+    "fb:create:reallive:gbk",
+  ]);
+  await s2.close();
+
+  // 3) AVG32 via loadFont callback (takes precedence over fontURL and supports ArrayBuffer).
+  let loadCalls = 0;
+  const f3 = await fixture(undefined, {}, {fetch: mockFetch});
+  const s3 = await f3.create({
+    engine: "avg32",
+    nls: "sjis",
+    language: undefined,
+    fontURL: "blob:https://retrom.test/unused",
+    loadFont: async () => {loadCalls++; return new Uint8Array([0, 1, 0, 0, 9, 8, 7]).buffer;},
+  });
+  assert.equal(loadCalls, 1);
+  assert.ok(!fetched.includes("blob:https://retrom.test/unused"));
+  assert.deepEqual(f3.calls.slice(0, 3), ["defaultFont:clear", "defaultFont:set:7", "hook:clear"]);
+  assert.ok(f3.calls.indexOf("defaultFont:set:7") < f3.calls.indexOf("fb:create:avg32:sjis"));
+  await s3.close();
+
+  // 4) HTTP error, empty payload, and WASM font rejection fail cleanly and restore AudioContext.
+  const f404 = await fixture(undefined, {}, {fetch: mockFetch});
+  await assert.rejects(f404.create({fontURL: "blob:https://retrom.test/missing"}), /SIGLUS_FONT_LOAD_FAILED/);
+  assert.equal(f404.context.AudioContext, f404.AudioContext);
+
+  const fEmpty = await fixture(undefined, {}, {fetch: mockFetch});
+  await assert.rejects(fEmpty.create({fontURL: "blob:https://retrom.test/empty"}), /SIGLUS_FONT_LOAD_FAILED/);
+  assert.equal(fEmpty.context.AudioContext, fEmpty.AudioContext);
+
+  const fInvalid = await fixture("defaultFont", {}, {fetch: mockFetch});
+  await assert.rejects(fInvalid.create({fontURL: "blob:https://retrom.test/corrupt"}), /invalid default font bytes/);
+  assert.equal(fInvalid.context.AudioContext, fInvalid.AudioContext);
 });
 
 test("framebuffer bridge skips redundant putImageData when frame_generation is unchanged", async () => {

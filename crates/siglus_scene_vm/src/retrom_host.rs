@@ -150,6 +150,24 @@ pub fn retrom_clear_text_hook() {
     game_fs::clear_text_hook();
 }
 
+/// Install an in-memory host-provided default fallback font (TTF/OTF/TTC)
+/// before engine creation. Shared across SiglusEngine, RealLive, and AVG32.
+#[wasm_bindgen]
+pub fn retrom_set_default_font(bytes: Vec<u8>) -> Result<(), JsValue> {
+    crate::text_render::validate_default_font_bytes(&bytes).map_err(js_error)?;
+    crate::text_render::clear_host_default_font();
+    game_fs::set_default_host_font(bytes);
+    Ok(())
+}
+
+/// Clear any previously installed host default fallback font so fonts never
+/// leak across sessions.
+#[wasm_bindgen]
+pub fn retrom_clear_default_font() {
+    crate::text_render::clear_host_default_font();
+    game_fs::clear_default_host_font();
+}
+
 /// Configure or clear the `SYSTEM.GET_LANGUAGE()` override before game creation.
 /// Passing `None` (JS `null`/`undefined`) or an empty string restores the `"JP"` default.
 #[wasm_bindgen]

@@ -218,14 +218,23 @@ impl FontSet {
 
     pub fn load_for_game_with_priority(root: &Path, font_priority: bool) -> Self {
         let host_fonts = game_fs::host_fonts();
+        let default_fonts: Vec<_> = game_fs::default_host_font().into_iter().collect();
         let static_fonts = game_fs::static_host_fonts();
-        Self::load_with_sources(root, font_priority, &host_fonts, &static_fonts, true)
+        Self::load_with_sources(
+            root,
+            font_priority,
+            &host_fonts,
+            &default_fonts,
+            &static_fonts,
+            true,
+        )
     }
 
     fn load_with_sources(
         root: &Path,
         font_priority: bool,
         host_fonts: &[Arc<Vec<u8>>],
+        default_fonts: &[Arc<Vec<u8>>],
         static_fonts: &[&'static [u8]],
         include_native_fallbacks: bool,
     ) -> Self {
@@ -246,6 +255,9 @@ impl FontSet {
                         faces.extend(load_faces(bytes, false));
                     }
                 }
+            }
+            for bytes in default_fonts {
+                faces.extend(load_faces(bytes.as_ref().clone(), false));
             }
             for &bytes in static_fonts {
                 faces.extend(load_faces_static(bytes, false));
@@ -294,6 +306,9 @@ impl FontSet {
         }
 
         let mut static_cjk = Vec::new();
+        for bytes in default_fonts {
+            static_cjk.extend(load_faces(bytes.as_ref().clone(), true));
+        }
         for &bytes in static_fonts {
             static_cjk.extend(load_faces_static(bytes, true));
         }
@@ -319,14 +334,16 @@ impl FontSet {
         }
     }
 
-    /// Explicit host fonts followed by embedded static and system CJK fonts.
+    /// Explicit host fonts followed by runtime/embedded default and system CJK fonts.
     pub fn load_system() -> Self {
         let host_fonts = game_fs::host_fonts();
+        let default_fonts: Vec<_> = game_fs::default_host_font().into_iter().collect();
         let static_fonts = game_fs::static_host_fonts();
         Self::load_with_sources(
             Path::new(""),
             game_fs::text_hook_font_priority(),
             &host_fonts,
+            &default_fonts,
             &static_fonts,
             true,
         )
@@ -639,7 +656,7 @@ mod tests {
         std::fs::create_dir_all(&dir_full).unwrap();
         std::fs::write(dir_full.join("full_sc.ttf"), &full_sc_bytes).unwrap();
         let mut fonts_full =
-            FontSet::load_with_sources(&dir_full, true, &[], &[host_cjk_bytes], false);
+            FontSet::load_with_sources(&dir_full, true, &[], &[], &[host_cjk_bytes], false);
         assert_eq!(primary_advance(&fonts_full, '鲷'), 920.0);
         assert_eq!(fonts_full.faces.len(), 2);
         assert_anomaly_rasterizes(&mut fonts_full);
@@ -649,7 +666,7 @@ mod tests {
         std::fs::create_dir_all(&dir_subset).unwrap();
         std::fs::write(dir_subset.join("subset_sc.ttf"), &subset_sc_bytes).unwrap();
         let mut fonts_subset =
-            FontSet::load_with_sources(&dir_subset, true, &[], &[host_cjk_bytes], false);
+            FontSet::load_with_sources(&dir_subset, true, &[], &[], &[host_cjk_bytes], false);
         assert_eq!(primary_advance(&fonts_subset, '鲷'), 1000.0);
         assert_anomaly_rasterizes(&mut fonts_subset);
 
@@ -658,7 +675,7 @@ mod tests {
         std::fs::create_dir_all(&dir_jp).unwrap();
         std::fs::write(dir_jp.join("jp_only.ttf"), &jp_only_bytes).unwrap();
         let mut fonts_jp =
-            FontSet::load_with_sources(&dir_jp, true, &[], &[host_cjk_bytes], false);
+            FontSet::load_with_sources(&dir_jp, true, &[], &[], &[host_cjk_bytes], false);
         assert_eq!(primary_advance(&fonts_jp, '鲷'), 1000.0);
         assert_anomaly_rasterizes(&mut fonts_jp);
 
@@ -666,7 +683,8 @@ mod tests {
         let mut fonts_overlay_full = FontSet::load_with_sources(
             Path::new(""),
             true,
-            &[Arc::new(full_sc_bytes)],
+            &[Arc::new(full_sc_bytes.clone())],
+            &[],
             &[host_cjk_bytes],
             false,
         );
@@ -676,12 +694,38 @@ mod tests {
         let mut fonts_overlay_subset = FontSet::load_with_sources(
             Path::new(""),
             true,
-            &[Arc::new(subset_sc_bytes)],
+            &[Arc::new(subset_sc_bytes.clone())],
+            &[],
             &[host_cjk_bytes],
             false,
         );
         assert_eq!(primary_advance(&fonts_overlay_subset, '鲷'), 1000.0);
         assert_anomaly_rasterizes(&mut fonts_overlay_subset);
+
+        // (e) Runtime host default font (wasm32 path with no embedded static_fonts):
+        // under font_priority=false, bundled game font stays primary while host default
+        // provides fallback; under font_priority=true, subsetted/JP game fonts yield to
+        // host default while full-SC bundled fonts stay primary.
+        let runtime_default = vec![Arc::new(host_cjk_bytes.to_vec())];
+        let mut fonts_wasm_default_only =
+            FontSet::load_with_sources(Path::new(""), false, &[], &runtime_default, &[], false);
+        assert_eq!(primary_advance(&fonts_wasm_default_only, '鲷'), 1000.0);
+        assert_anomaly_rasterizes(&mut fonts_wasm_default_only);
+
+        let fonts_wasm_bundled_normal =
+            FontSet::load_with_sources(&dir_jp, false, &[], &runtime_default, &[], false);
+        assert_eq!(primary_advance(&fonts_wasm_bundled_normal, 'あ'), 800.0);
+        assert_eq!(fonts_wasm_bundled_normal.faces.len(), 2);
+
+        let mut fonts_wasm_subset_priority =
+            FontSet::load_with_sources(&dir_subset, true, &[], &runtime_default, &[], false);
+        assert_eq!(primary_advance(&fonts_wasm_subset_priority, '鲷'), 1000.0);
+        assert_anomaly_rasterizes(&mut fonts_wasm_subset_priority);
+
+        let mut fonts_wasm_full_priority =
+            FontSet::load_with_sources(&dir_full, true, &[], &runtime_default, &[], false);
+        assert_eq!(primary_advance(&fonts_wasm_full_priority, '鲷'), 920.0);
+        assert_anomaly_rasterizes(&mut fonts_wasm_full_priority);
 
         let _ = std::fs::remove_dir_all(&base);
     }
