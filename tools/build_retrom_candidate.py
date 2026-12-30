@@ -50,6 +50,17 @@ def source_digest():
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
+def font_license_input():
+    cache = ROOT / "dist/retrom-inputs/font"
+    cache.mkdir(parents=True, exist_ok=True)
+    license_path = cache / "OFL.txt"
+    if not license_path.exists():
+        urllib.request.urlretrieve(f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/OFL.txt", license_path)
+    if digest(license_path) != FONT_LICENSE_SHA:
+        raise ValueError("SIGLUS_FONT_LICENSE_HASH_MISMATCH")
+    return license_path
+
+
 def font_inputs():
     cache = ROOT / "dist/retrom-inputs/font"
     cache.mkdir(parents=True, exist_ok=True)
@@ -58,12 +69,7 @@ def font_inputs():
         urllib.request.urlretrieve(f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf", font)
     if digest(font) != FONT_SHA:
         raise ValueError("SIGLUS_FONT_HASH_MISMATCH")
-    license_path = cache / "OFL.txt"
-    if not license_path.exists():
-        urllib.request.urlretrieve(f"https://raw.githubusercontent.com/google/fonts/{FONT_COMMIT}/ofl/notosanssc/OFL.txt", license_path)
-    if digest(license_path) != FONT_LICENSE_SHA:
-        raise ValueError("SIGLUS_FONT_LICENSE_HASH_MISMATCH")
-    return font, license_path
+    return font, font_license_input()
 
 
 def main():
@@ -71,7 +77,7 @@ def main():
     if not output.is_absolute() or output.is_symlink() or output.exists() and any(output.iterdir()):
         raise ValueError("SIGLUS_EMPTY_ABSOLUTE_OUTPUT_REQUIRED")
     output.mkdir(parents=True, exist_ok=True)
-    font, font_license = font_inputs()
+    font_license = font_license_input()
     bindgen = os.environ.get("WASM_BINDGEN", "wasm-bindgen")
     version = subprocess.check_output([bindgen, "--version"]).decode().strip()
     if version != "wasm-bindgen 0.2.130":
@@ -79,8 +85,9 @@ def main():
     run("npm", "ci", "--prefix", "platform/retrom")
     run("npm", "test", "--prefix", "platform/retrom")
     source = source_digest()
-    environment = dict(os.environ, SIGLUS_DEFAULT_FONT_PATH=str(font), RUSTFLAGS="-A static_mut_refs",
+    environment = dict(os.environ, RUSTFLAGS="-A static_mut_refs",
                        CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
+    environment.pop("SIGLUS_DEFAULT_FONT_PATH", None)
     run("cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
         "-p", "game_launcher", "--lib", "-j", os.environ.get("SIGLUS_BUILD_JOBS", "6"), env=environment)
     with tempfile.TemporaryDirectory(prefix="retrom-stage-", dir=ROOT / "dist") as temporary:

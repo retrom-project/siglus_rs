@@ -84,6 +84,33 @@ fn load_face_static(bytes: &'static [u8], prefer_sc: bool) -> Option<FontArc> {
     })
 }
 
+fn load_default_face_bytes(bytes: &[u8], prefer_sc: bool) -> Option<FontArc> {
+    if !bytes.starts_with(b"ttcf") {
+        let mut face = FontVec::try_from_vec(bytes.to_vec()).ok()?;
+        let _ = face.set_variation(b"wght", 400.0);
+        return Some(FontArc::from(face));
+    }
+    let faces: Vec<FontVec> = (0..16)
+        .filter_map(|index| FontVec::try_from_vec_and_index(bytes.to_vec(), index).ok())
+        .collect();
+    let preferred = if prefer_sc {
+        faces
+            .iter()
+            .position(face_supports_sc)
+            .or_else(|| faces.iter().position(|face| face.glyph_id('あ').0 != 0))
+            .unwrap_or(0)
+    } else {
+        faces
+            .iter()
+            .position(|face| face.glyph_id('あ').0 != 0 || face_supports_sc(face))
+            .unwrap_or(0)
+    };
+    faces.into_iter().nth(preferred).map(|mut face| {
+        let _ = face.set_variation(b"wght", 400.0);
+        FontArc::from(face)
+    })
+}
+
 fn load_face_bytes(bytes: Vec<u8>, prefer_sc: bool, require_cjk_or_kana: bool) -> Option<FontArc> {
     let matches = |face: &FontVec| {
         !require_cjk_or_kana || face.glyph_id('あ').0 != 0 || face_supports_sc(face)
@@ -173,8 +200,16 @@ impl TrueTypeFont {
 
     pub fn load_for_game_with_priority(root: &Path, font_priority: bool) -> Option<Self> {
         let host_fonts = game_fs::host_fonts();
+        let default_fonts: Vec<_> = game_fs::default_host_font().into_iter().collect();
         let static_fonts = game_fs::static_host_fonts();
-        Self::load_with_sources(root, font_priority, &host_fonts, &static_fonts, true)
+        Self::load_with_sources(
+            root,
+            font_priority,
+            &host_fonts,
+            &default_fonts,
+            &static_fonts,
+            true,
+        )
     }
 
     /// A Japanese/CJK system font, preferring host-supplied fonts and `AVG32_FONT`.
@@ -186,6 +221,7 @@ impl TrueTypeFont {
         root: &Path,
         font_priority: bool,
         host_fonts: &[Arc<Vec<u8>>],
+        default_fonts: &[Arc<Vec<u8>>],
         static_fonts: &[&'static [u8]],
         include_native_fallbacks: bool,
     ) -> Option<Self> {
@@ -209,6 +245,11 @@ impl TrueTypeFont {
                     {
                         faces.push(face);
                     }
+                }
+            }
+            for bytes in default_fonts {
+                if let Some(face) = load_default_face_bytes(bytes.as_slice(), false) {
+                    faces.push(face);
                 }
             }
             for &bytes in static_fonts {
@@ -255,6 +296,11 @@ impl TrueTypeFont {
             }
 
             let mut static_cjk = Vec::new();
+            for bytes in default_fonts {
+                if let Some(face) = load_default_face_bytes(bytes.as_slice(), true) {
+                    static_cjk.push(face);
+                }
+            }
             for &bytes in static_fonts {
                 if let Some(face) = load_face_static(bytes, true) {
                     static_cjk.push(face);
@@ -618,7 +664,7 @@ mod tests {
         std::fs::create_dir_all(&dir_full).unwrap();
         std::fs::write(dir_full.join("full_sc.ttf"), &full_sc_bytes).unwrap();
         let mut font_full =
-            TrueTypeFont::load_with_sources(&dir_full, true, &[], &[host_cjk_bytes], false)
+            TrueTypeFont::load_with_sources(&dir_full, true, &[], &[], &[host_cjk_bytes], false)
                 .expect("full SC font");
         assert_eq!(primary_advance(&font_full, '鲷'), 920.0);
         assert_eq!(font_full.faces.len(), 2);
@@ -629,7 +675,7 @@ mod tests {
         std::fs::create_dir_all(&dir_subset).unwrap();
         std::fs::write(dir_subset.join("subset_sc.ttf"), &subset_sc_bytes).unwrap();
         let mut font_subset =
-            TrueTypeFont::load_with_sources(&dir_subset, true, &[], &[host_cjk_bytes], false)
+            TrueTypeFont::load_with_sources(&dir_subset, true, &[], &[], &[host_cjk_bytes], false)
                 .expect("fallback CJK font");
         assert_eq!(primary_advance(&font_subset, '鲷'), 1000.0);
         assert_anomaly_rasterizes(&mut font_subset);
@@ -639,7 +685,7 @@ mod tests {
         std::fs::create_dir_all(&dir_jp).unwrap();
         std::fs::write(dir_jp.join("jp_only.ttf"), &jp_only_bytes).unwrap();
         let mut font_jp =
-            TrueTypeFont::load_with_sources(&dir_jp, true, &[], &[host_cjk_bytes], false)
+            TrueTypeFont::load_with_sources(&dir_jp, true, &[], &[], &[host_cjk_bytes], false)
                 .expect("fallback CJK font");
         assert_eq!(primary_advance(&font_jp, '鲷'), 1000.0);
         assert_anomaly_rasterizes(&mut font_jp);
@@ -648,7 +694,8 @@ mod tests {
         let mut font_overlay_full = TrueTypeFont::load_with_sources(
             Path::new(""),
             true,
-            &[Arc::new(full_sc_bytes)],
+            &[Arc::new(full_sc_bytes.clone())],
+            &[],
             &[host_cjk_bytes],
             false,
         )
@@ -659,13 +706,43 @@ mod tests {
         let mut font_overlay_subset = TrueTypeFont::load_with_sources(
             Path::new(""),
             true,
-            &[Arc::new(subset_sc_bytes)],
+            &[Arc::new(subset_sc_bytes.clone())],
+            &[],
             &[host_cjk_bytes],
             false,
         )
         .expect("host CJK fallback");
         assert_eq!(primary_advance(&font_overlay_subset, '鲷'), 1000.0);
         assert_anomaly_rasterizes(&mut font_overlay_subset);
+
+        // (e) Runtime host default font (wasm32 path with no embedded static_fonts):
+        // under font_priority=false, bundled game font stays primary while host default
+        // provides fallback; under font_priority=true, subsetted/JP game fonts yield to
+        // host default while full-SC bundled fonts stay primary.
+        let runtime_default = vec![Arc::new(host_cjk_bytes.to_vec())];
+        let mut font_wasm_default_only =
+            TrueTypeFont::load_with_sources(Path::new(""), false, &[], &runtime_default, &[], false)
+                .expect("runtime default font without static embedded font");
+        assert_eq!(primary_advance(&font_wasm_default_only, '鲷'), 1000.0);
+        assert_anomaly_rasterizes(&mut font_wasm_default_only);
+
+        let font_wasm_bundled_normal =
+            TrueTypeFont::load_with_sources(&dir_jp, false, &[], &runtime_default, &[], false)
+                .expect("bundled JP font with runtime default fallback");
+        assert_eq!(primary_advance(&font_wasm_bundled_normal, 'あ'), 800.0);
+        assert_eq!(font_wasm_bundled_normal.faces.len(), 2);
+
+        let mut font_wasm_subset_priority =
+            TrueTypeFont::load_with_sources(&dir_subset, true, &[], &runtime_default, &[], false)
+                .expect("runtime default font overrides subsetted bundled font");
+        assert_eq!(primary_advance(&font_wasm_subset_priority, '鲷'), 1000.0);
+        assert_anomaly_rasterizes(&mut font_wasm_subset_priority);
+
+        let mut font_wasm_full_priority =
+            TrueTypeFont::load_with_sources(&dir_full, true, &[], &runtime_default, &[], false)
+                .expect("full SC bundled preserved ahead of runtime default");
+        assert_eq!(primary_advance(&font_wasm_full_priority, '鲷'), 920.0);
+        assert_anomaly_rasterizes(&mut font_wasm_full_priority);
 
         let _ = std::fs::remove_dir_all(&base);
     }

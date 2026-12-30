@@ -32,10 +32,12 @@ sources retain the repository's MPL-2.0 terms and applicable upstream notices.
 
 ## Font and local dependencies
 
-The embedded default font is Noto Sans SC, SIL Open Font License 1.1, from
-google/fonts a85815a42757630ce188fdad368c2dfc444d4773, SHA-256
+Browser `wasm32-unknown-unknown` binaries do not embed the default font and
+instead load a host-provided shared CJK fallback font at runtime. Native builds
+and the corresponding source archive retain Noto Sans SC, SIL Open Font License
+1.1, from google/fonts a85815a42757630ce188fdad368c2dfc444d4773, SHA-256
 a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da.
-FONT-OFL.txt accompanies the binary. The upstream MS PGothic font is removed
+FONT-OFL.txt accompanies the package. The upstream MS PGothic font is removed
 from the maintenance branch and source release. Epaint's separately embedded
 fonts retain their OFL/UFL/MIT notices reproduced below.
 

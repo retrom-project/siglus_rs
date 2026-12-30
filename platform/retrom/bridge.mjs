@@ -91,20 +91,27 @@ export async function create(options) {
       retrom_resource_key,
       retrom_set_text_hook,
       retrom_clear_text_hook,
+      retrom_set_default_font,
+      retrom_clear_default_font,
       retrom_set_language_code,
       launcherAddFont,
       launcherClearFonts,
     } = await import("./pkg/siglus_scene_vm.js");
-    const wasm = await init({module_or_path: options.wasmURL});
+    const [wasm, defaultFontBytes] = await Promise.all([
+      init({module_or_path: options.wasmURL}),
+      loadDefaultFontBytes(options),
+    ]);
+    if (stopped) throw new Error("SIGLUS_ABORTED");
+    retrom_clear_default_font?.();
+    if (defaultFontBytes) {
+      if (typeof retrom_set_default_font !== "function") {
+        throw new Error("SIGLUS_FONT_ABI_UNAVAILABLE");
+      }
+      retrom_set_default_font(defaultFontBytes);
+    }
     retrom_clear_text_hook?.();
     if (options.textHook != null) {
-      const hookBytes = options.textHook instanceof Uint8Array
-        ? options.textHook
-        : ArrayBuffer.isView(options.textHook)
-          ? new Uint8Array(options.textHook.buffer, options.textHook.byteOffset, options.textHook.byteLength)
-          : (options.textHook instanceof ArrayBuffer || Object.prototype.toString.call(options.textHook) === "[object ArrayBuffer]")
-            ? new Uint8Array(options.textHook)
-            : null;
+      const hookBytes = normalizeBinaryInput(options.textHook);
       if (!hookBytes || !hookBytes.byteLength || typeof retrom_set_text_hook !== "function") {
         throw new Error("SIGLUS_TEXT_HOOK_INVALID");
       }
@@ -340,6 +347,39 @@ export async function create(options) {
       close,
     };
   } catch (error) {await close(); throw error;}
+}
+
+function normalizeBinaryInput(raw) {
+  if (raw instanceof Uint8Array) return raw;
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
+    return new Uint8Array(raw);
+  }
+  return null;
+}
+
+async function loadDefaultFontBytes(options) {
+  if (typeof options.loadFont === "function") {
+    let raw;
+    try {
+      raw = await options.loadFont();
+    } catch (error) {
+      if (error instanceof Error && error.message) throw error;
+      throw new Error("SIGLUS_FONT_LOAD_FAILED");
+    }
+    const bytes = normalizeBinaryInput(raw);
+    if (!bytes || !bytes.byteLength) throw new Error("SIGLUS_FONT_LOAD_FAILED");
+    return bytes;
+  }
+  if (typeof options.fontURL === "string" && options.fontURL.trim().length > 0) {
+    if (typeof fetch !== "function") throw new Error("SIGLUS_FONT_LOAD_FAILED");
+    const response = await fetch(options.fontURL);
+    if (!response || !response.ok) throw new Error("SIGLUS_FONT_LOAD_FAILED");
+    const bytes = normalizeBinaryInput(await response.arrayBuffer());
+    if (!bytes || !bytes.byteLength) throw new Error("SIGLUS_FONT_LOAD_FAILED");
+    return bytes;
+  }
+  return null;
 }
 
 function keyCode(code) {

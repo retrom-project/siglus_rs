@@ -7,15 +7,116 @@
 
 use crate::assets::RgbaImage;
 use crate::image_manager::{ImageHandle, ImageManager};
-use ab_glyph::{Font, FontArc, FontRef, PxScale, ScaleFont, VariableFont, point};
+use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, ScaleFont, VariableFont, point};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static MISSING_CONFIGURED_FONTS_LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static HOST_DEFAULT_FONT: Mutex<Option<FontArc>> = Mutex::new(None);
+static GAME_FS_DEFAULT_FONT_CACHE: Mutex<Option<(Arc<Vec<u8>>, FontArc)>> = Mutex::new(None);
 
-// Share one embedded font allocation between game text and desktop dialogs.
+// Share one embedded font allocation between game text and desktop dialogs on
+// native targets. WebAssembly browser builds omit the ~17 MiB compile-time
+// font and receive a shared host-provided CJK fallback font at runtime.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) static DEFAULT_FONT_BYTES: &[u8] = include_bytes!(env!("SIGLUS_DEFAULT_FONT_PATH"));
+
+fn select_default_face_index(bytes: &[u8]) -> Result<u32, String> {
+    if bytes.is_empty() {
+        return Err("empty default font payload".to_string());
+    }
+    let face_count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1).min(16);
+    if face_count <= 1 {
+        FontRef::try_from_slice(bytes).map_err(|_| "invalid default font bytes".to_string())?;
+        return Ok(0);
+    }
+    let faces: Vec<(u32, FontRef<'_>)> = (0..face_count)
+        .filter_map(|index| {
+            FontRef::try_from_slice_and_index(bytes, index)
+                .ok()
+                .map(|face| (index, face))
+        })
+        .collect();
+    if faces.is_empty() {
+        return Err("invalid default font collection".to_string());
+    }
+    let selected = faces
+        .iter()
+        .find(|(_, face)| game_fs::font_supports_sc(|ch| face.glyph_id(ch).0 != 0))
+        .or_else(|| faces.iter().find(|(_, face)| face.glyph_id('あ').0 != 0))
+        .unwrap_or(&faces[0]);
+    Ok(selected.0)
+}
+
+/// Validates a host-provided TTF/OTF/TTC font slice without cloning its bytes.
+pub fn validate_default_font_bytes(bytes: &[u8]) -> Result<(), String> {
+    select_default_face_index(bytes).map(|_| ())
+}
+
+/// Parses a host-provided TTF/OTF/TTC font buffer into a shared `FontArc`,
+/// pinning variable `wght` faces to regular weight (`400`).
+pub fn parse_default_font_arc(bytes: Vec<u8>) -> Result<FontArc, String> {
+    let face_index = select_default_face_index(&bytes)?;
+    let mut font = FontVec::try_from_vec_and_index(bytes, face_index)
+        .map_err(|_| "invalid default font bytes".to_string())?;
+    let _ = font.set_variation(b"wght", 400.0);
+    Ok(FontArc::from(font))
+}
+
+/// Installs an explicit host-provided default fallback font for Siglus text rendering.
+pub fn set_host_default_font(bytes: Vec<u8>) -> Result<(), String> {
+    let font = parse_default_font_arc(bytes)?;
+    match HOST_DEFAULT_FONT.lock() {
+        Ok(mut slot) => *slot = Some(font),
+        Err(poisoned) => *poisoned.into_inner() = Some(font),
+    }
+    match GAME_FS_DEFAULT_FONT_CACHE.lock() {
+        Ok(mut cache) => *cache = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+    Ok(())
+}
+
+/// Clears any host-provided default fallback font and cached `game_fs` default face.
+pub fn clear_host_default_font() {
+    match HOST_DEFAULT_FONT.lock() {
+        Ok(mut slot) => *slot = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+    match GAME_FS_DEFAULT_FONT_CACHE.lock() {
+        Ok(mut cache) => *cache = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
+fn host_default_font_arc() -> Option<FontArc> {
+    match HOST_DEFAULT_FONT.lock() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn cached_game_fs_default_font_arc(bytes: &Arc<Vec<u8>>) -> Option<FontArc> {
+    {
+        let cache = match GAME_FS_DEFAULT_FONT_CACHE.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((cached_bytes, font)) = cache.as_ref()
+            && Arc::ptr_eq(cached_bytes, bytes)
+        {
+            return Some(font.clone());
+        }
+    }
+    let font = parse_default_font_arc(bytes.as_ref().clone()).ok()?;
+    let mut cache = match GAME_FS_DEFAULT_FONT_CACHE.lock() {
+        Ok(cache) => cache,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *cache = Some((Arc::clone(bytes), font.clone()));
+    Some(font)
+}
 
 fn embedded_default_font_arc() -> Option<FontArc> {
     static CACHED: OnceLock<Option<FontArc>> = OnceLock::new();
@@ -32,6 +133,23 @@ fn embedded_default_font_arc() -> Option<FontArc> {
             Some(FontArc::from(font))
         })
         .clone()
+}
+
+fn default_font_arc_with_source() -> Option<(FontArc, &'static str)> {
+    if let Some(font) = host_default_font_arc() {
+        return Some((font, embedded_font::HOST_DEFAULT_FONT_SOURCE));
+    }
+    if let Some(bytes) = game_fs::default_host_font()
+        && let Some(font) = cached_game_fs_default_font_arc(&bytes)
+    {
+        return Some((font, embedded_font::HOST_DEFAULT_FONT_SOURCE));
+    }
+    embedded_default_font_arc().map(|font| {
+        (
+            font,
+            embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap_or("embedded:default-font"),
+        )
+    })
 }
 
 fn log_missing_configured_font_once(requested_name: &str, fallback: Option<&Path>) {
@@ -63,8 +181,12 @@ fn log_missing_configured_font_once(requested_name: &str, fallback: Option<&Path
 }
 
 mod embedded_font {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub const EMBEDDED_DEFAULT_FONT: Option<&'static [u8]> = Some(super::DEFAULT_FONT_BYTES);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub const EMBEDDED_DEFAULT_FONT: Option<&'static [u8]> = None;
     pub const EMBEDDED_DEFAULT_FONT_SOURCE: Option<&'static str> = Some("assets/fonts/default.ttf");
+    pub const HOST_DEFAULT_FONT_SOURCE: &str = "host:default-font";
     pub const EMBEDDED_DEFAULT_FONT_ALIASES: &[&str] = &[
         "ＭＳ Ｐゴシック",
         "MS PGothic",
@@ -376,8 +498,12 @@ impl FontCache {
     fn fallback_files(&self) -> &[FallbackFontFile] {
         self.fallback_files.get_or_init(|| {
             let embedded_entry = || {
-                embedded_default_font_arc().map(|font| FallbackFontFile {
-                    path: PathBuf::from("embedded:default-font"),
+                default_font_arc_with_source().map(|(font, source)| FallbackFontFile {
+                    path: PathBuf::from(if source == embedded_font::HOST_DEFAULT_FONT_SOURCE {
+                        source
+                    } else {
+                        "embedded:default-font"
+                    }),
                     faces: OnceLock::from(vec![font]),
                 })
             };
@@ -714,12 +840,10 @@ impl FontCache {
         if self.font.is_some() {
             return true;
         }
-        let Some(font) = embedded_default_font_arc() else {
+        let Some((font, source)) = default_font_arc_with_source() else {
             return false;
         };
         self.font = Some(font);
-        let source =
-            embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap_or("embedded:default-font");
         self.loaded_from = Some(PathBuf::from(source));
         self.loaded_face_index = 0;
         true
@@ -2603,13 +2727,16 @@ fn render_text_ab_glyph_rgba(
 }
 
 pub fn embedded_default_font_available() -> bool {
-    embedded_font::EMBEDDED_DEFAULT_FONT.is_some()
+    host_default_font_arc().is_some()
+        || game_fs::default_host_font().is_some()
+        || embedded_font::EMBEDDED_DEFAULT_FONT.is_some()
 }
 
-/// Raw bytes of the compile-time embedded Noto Sans SC font, shared zero-copy
-/// with the other engines linked into `game_launcher`.
+/// Raw bytes of the compile-time embedded Noto Sans SC font on native targets
+/// (empty on `wasm32-unknown-unknown`, where the browser host supplies the
+/// shared CJK fallback font at runtime).
 pub fn embedded_default_font_bytes() -> &'static [u8] {
-    DEFAULT_FONT_BYTES
+    embedded_font::EMBEDDED_DEFAULT_FONT.unwrap_or(&[])
 }
 
 pub fn embedded_default_font_names() -> &'static [&'static str] {
@@ -3636,6 +3763,231 @@ mod fallback_tests {
                 .ends_with(embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap())
         );
         assert_anomaly_renders(&cache_named_subset);
+    }
+
+    fn build_synthetic_cff_otf(chars: &str) -> Vec<u8> {
+        let unique: Vec<u32> = chars
+            .chars()
+            .map(u32::from)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        // Build a minimal valid CFF v1 table with 2 glyphs (.notdef and a 600x600 square).
+        let encode_index = |items: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+            if items.is_empty() {
+                return out;
+            }
+            out.push(1); // offSize = 1
+            let mut off = 1u8;
+            out.push(off);
+            for item in items {
+                off = off.checked_add(item.len() as u8).expect("small CFF index");
+                out.push(off);
+            }
+            for item in items {
+                out.extend_from_slice(item);
+            }
+            out
+        };
+        let encode_cff_int = |val: i32| -> Vec<u8> {
+            if (-107..=107).contains(&val) {
+                vec![(val + 139) as u8]
+            } else if (108..=1131).contains(&val) {
+                let v = val - 108;
+                vec![((v >> 8) + 247) as u8, (v & 0xff) as u8]
+            } else if (-1131..=-108).contains(&val) {
+                let v = -val - 108;
+                vec![((v >> 8) + 251) as u8, (v & 0xff) as u8]
+            } else {
+                let mut v = vec![29u8];
+                v.extend_from_slice(&val.to_be_bytes());
+                v
+            }
+        };
+
+        let name_index = encode_index(&[b"TestOTF".to_vec()]);
+        let string_index = encode_index(&[]);
+        let global_subr_index = encode_index(&[]);
+        // .notdef = endchar (14)
+        let notdef_cs = vec![14u8];
+        // glyph 1: 100 100 rmoveto (21), 600 hlineto (6), 600 vlineto (7), -600 hlineto (6), endchar (14)
+        let mut box_cs = Vec::new();
+        box_cs.extend(encode_cff_int(100));
+        box_cs.extend(encode_cff_int(100));
+        box_cs.push(21);
+        box_cs.extend(encode_cff_int(600));
+        box_cs.push(6);
+        box_cs.extend(encode_cff_int(600));
+        box_cs.push(7);
+        box_cs.extend(encode_cff_int(-600));
+        box_cs.push(6);
+        box_cs.push(14);
+        let charstrings_index = encode_index(&[notdef_cs, box_cs]);
+        // Charset format 0 with 1 non-.notdef glyph (SID 1 = "space" standard string).
+        let charset = vec![0u8, 0, 1];
+        // Empty Private DICT (1 byte: defaultWidthX=0 -> 139, op 20)
+        let private_dict = vec![139u8, 20];
+
+        // Compute fixed-size Top DICT (using 5-byte int operator 29 for offsets so size is constant).
+        let encode_top_dict = |charset_off: i32, charstrings_off: i32, priv_off: i32| -> Vec<u8> {
+            let mut d = Vec::new();
+            // charset (op 15)
+            d.push(29);
+            d.extend_from_slice(&charset_off.to_be_bytes());
+            d.push(15);
+            // CharStrings (op 17)
+            d.push(29);
+            d.extend_from_slice(&charstrings_off.to_be_bytes());
+            d.push(17);
+            // Private (size, offset, op 18)
+            d.push(29);
+            d.extend_from_slice(&(private_dict.len() as i32).to_be_bytes());
+            d.push(29);
+            d.extend_from_slice(&priv_off.to_be_bytes());
+            d.push(18);
+            d
+        };
+        let dummy_top_index = encode_index(&[encode_top_dict(0, 0, 0)]);
+        let header_len = 4usize;
+        let base_off =
+            header_len + name_index.len() + dummy_top_index.len() + string_index.len() + global_subr_index.len();
+        let charset_off = base_off as i32;
+        let charstrings_off = (base_off + charset.len()) as i32;
+        let priv_off = (base_off + charset.len() + charstrings_index.len()) as i32;
+        let top_index = encode_index(&[encode_top_dict(charset_off, charstrings_off, priv_off)]);
+        assert_eq!(top_index.len(), dummy_top_index.len());
+
+        let mut cff = vec![1u8, 0, 4, 1]; // CFF v1.0, hdrSize=4, offSize=1
+        cff.extend_from_slice(&name_index);
+        cff.extend_from_slice(&top_index);
+        cff.extend_from_slice(&string_index);
+        cff.extend_from_slice(&global_subr_index);
+        cff.extend_from_slice(&charset);
+        cff.extend_from_slice(&charstrings_index);
+        cff.extend_from_slice(&private_dict);
+
+        let mut cmap = Vec::new();
+        for value in [0u16, 1, 3, 10] {
+            cmap.extend_from_slice(&value.to_be_bytes());
+        }
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        let sub_len = 16u32 + (unique.len() as u32) * 12;
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&sub_len.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(unique.len() as u32).to_be_bytes());
+        for cp in unique {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&cp.to_be_bytes());
+            cmap.extend_from_slice(&1u32.to_be_bytes());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&100i16.to_be_bytes());
+        head[38..40].copy_from_slice(&100i16.to_be_bytes());
+        head[40..42].copy_from_slice(&700i16.to_be_bytes());
+        head[42..44].copy_from_slice(&700i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&880i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-120i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&1000u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::with_capacity(8);
+        hmtx.extend_from_slice(&1000u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&1000u16.to_be_bytes());
+        hmtx.extend_from_slice(&100i16.to_be_bytes());
+
+        let mut maxp = Vec::with_capacity(6);
+        maxp.extend_from_slice(&0x0000_5000u32.to_be_bytes()); // CFF maxp v0.5
+        maxp.extend_from_slice(&2u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let tables: [(&[u8; 4], Vec<u8>); 7] = [
+            (b"CFF ", cff),
+            (b"cmap", cmap),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"maxp", maxp),
+            (b"post", post),
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"OTTO");
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&64u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&48u16.to_be_bytes());
+        let mut offset = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn host_default_font_parser_accepts_otf_cff_and_ttf_and_rejects_invalid_bytes() {
+        assert!(validate_default_font_bytes(b"").is_err());
+        assert!(validate_default_font_bytes(b"not a font").is_err());
+        assert!(parse_default_font_arc(Vec::new()).is_err());
+        assert!(parse_default_font_arc(b"garbage".to_vec()).is_err());
+
+        // 1) Synthetic OTF/CFF ("OTTO") parses and rasterizes cleanly through ab_glyph.
+        let otf_bytes = build_synthetic_cff_otf("Aあ中鲷𠀋");
+        assert_eq!(&otf_bytes[..4], b"OTTO");
+        assert!(validate_default_font_bytes(&otf_bytes).is_ok());
+        let otf_font = parse_default_font_arc(otf_bytes).expect("parse OTF/CFF font");
+        let otf_resolved = ResolvedFonts {
+            primary: &otf_font,
+            cache: None,
+        };
+        for ch in ['A', 'あ', '中', '鲷', '𠀋'] {
+            assert_ne!(otf_font.glyph_id(ch).0, 0, "missing OTF glyph for {ch:?}");
+            let glyph = rasterize_ab_glyph(otf_resolved, ch, 24.0);
+            assert!(
+                glyph.width > 0 && glyph.height > 0 && glyph.bitmap.iter().any(|&v| v > 0),
+                "OTF/CFF outline failed to rasterize for {ch:?}"
+            );
+        }
+
+        // 2) TrueType ("00010000") parses and rasterizes cleanly through ab_glyph.
+        assert!(validate_default_font_bytes(DEFAULT_FONT_BYTES).is_ok());
+        let ttf_font =
+            parse_default_font_arc(DEFAULT_FONT_BYTES.to_vec()).expect("parse TTF font");
+        let ttf_resolved = ResolvedFonts {
+            primary: &ttf_font,
+            cache: None,
+        };
+        for ch in ['A', 'あ', '中', '鲷'] {
+            assert_ne!(ttf_font.glyph_id(ch).0, 0, "missing TTF glyph for {ch:?}");
+            let glyph = rasterize_ab_glyph(ttf_resolved, ch, 24.0);
+            assert!(
+                glyph.width > 0 && glyph.height > 0 && glyph.bitmap.iter().any(|&v| v > 0),
+                "TTF outline failed to rasterize for {ch:?}"
+            );
+        }
     }
 }
 

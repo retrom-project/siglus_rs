@@ -2,6 +2,13 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SIGLUS_DEFAULT_FONT_PATH");
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_arch == "wasm32" && target_os == "unknown" {
+        // Browser builds receive the shared CJK fallback font from the host at
+        // runtime instead of embedding ~17 MiB of font bytes into siglus_bg.wasm.
+        return;
+    }
     let path = std::env::var_os("SIGLUS_DEFAULT_FONT_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
