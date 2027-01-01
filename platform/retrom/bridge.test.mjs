@@ -105,7 +105,7 @@ async function fixture(failure, hooks = {}, extraEnv = {}) {
   module("./project.mjs", `
     export const projectView = (_files, _lang, _readFile, overlayRoots = []) => {
       calls.push("view:" + JSON.stringify(overlayRoots));
-      if (extraEnv.viewFactory) return extraEnv.viewFactory(writtenFiles);
+      if (extraEnv.viewFactory) return extraEnv.viewFactory(writtenFiles, _readFile);
       return {
         exists: () => true,
         count: () => 0,
@@ -587,4 +587,87 @@ test("bridge offloads encrypted Siglus key recovery to Worker, caches in Indexed
   assert.ok(f3.calls.includes("resource_key:main"));
   assert.equal(new TextDecoder().decode(f3.writtenFiles.get("key.toml")), 'override_string_encryption = "mdl"\nkey = [9, 8, 7]\n');
   await s3.close();
+});
+
+test("drops stale pointer, wheel and key inputs during async readFile stalls while preserving pre-stall releases", async () => {
+  let wrappedReadFile = null;
+  let resolveRead = null;
+  let triggerStall = false;
+  const pointerCalls = [];
+  const f = await fixture(undefined, {
+    step: async () => {
+      if (triggerStall) {
+        triggerStall = false;
+        await wrappedReadFile("Scene.pck", 0, 16);
+      }
+      return false;
+    },
+    pointer: (...args) => pointerCalls.push(args),
+  }, {
+    detailedKeys: true,
+    viewFactory: (writtenFiles, readFile) => {
+      wrappedReadFile = readFile;
+      return {
+        exists: () => true,
+        count: () => 1,
+        set: (name, bytes) => writtenFiles.set(name, bytes),
+      };
+    },
+  });
+  const session = await f.create({
+    engine: "siglus",
+    readFile: () => new Promise(resolve => {resolveRead = resolve;}),
+  });
+  const noop = () => {};
+
+  // Press ControlLeft before the I/O stall begins.
+  f.events.get("keydown")({type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, preventDefault: noop});
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(f.calls.includes("key:17:true"));
+
+  // Start next frame which suspends on async readFile.
+  triggerStall = true;
+  f.frame();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(typeof resolveRead, "function");
+
+  f.calls.length = 0;
+  pointerCalls.length = 0;
+
+  // Fire stale pointer, wheel, and key inputs during I/O stall.
+  f.events.get("pointermove")({type: "pointermove", clientX: 200, clientY: 100, ctrlKey: true, preventDefault: noop});
+  f.events.get("pointerdown")({type: "pointerdown", button: 0, clientX: 200, clientY: 100, ctrlKey: true, preventDefault: noop});
+  f.events.get("pointerup")({type: "pointerup", button: 0, clientX: 200, clientY: 100, ctrlKey: true, preventDefault: noop});
+  f.events.get("wheel")({type: "wheel", deltaY: 120, ctrlKey: true, preventDefault: noop});
+  f.events.get("keydown")({type: "keydown", code: "Enter", key: "Enter", ctrlKey: true, preventDefault: noop});
+  f.events.get("keyup")({type: "keyup", code: "Enter", key: "Enter", ctrlKey: true, preventDefault: noop});
+  f.events.get("keydown")({type: "keydown", code: "Space", key: " ", ctrlKey: true, preventDefault: noop});
+  // Release pre-stall held ControlLeft during stall: must pass through!
+  f.events.get("keyup")({type: "keyup", code: "ControlLeft", key: "Control", ctrlKey: false, preventDefault: noop});
+
+  // Resolve the slow read and flush the serial queue.
+  resolveRead(new Uint8Array(16));
+  await new Promise(r => setTimeout(r, 10));
+
+  // Only the pre-stall ControlLeft keyup should have executed (zero stale clicks, wheel, Enter, Space, or text).
+  assert.deepEqual(pointerCalls, []);
+  assert.deepEqual(f.calls.filter(c => c !== "step"), ["key:17:false"]);
+
+  // Releasing Space (whose keydown was suppressed during stall) after recovery must also be dropped.
+  f.calls.length = 0;
+  f.events.get("keyup")({type: "keyup", code: "Space", key: " ", ctrlKey: false, preventDefault: noop});
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(f.calls, []);
+
+  // Legitimate post-stall click and Enter key work normally.
+  f.events.get("pointerdown")({type: "pointerdown", button: 0, clientX: 320, clientY: 240, ctrlKey: false, preventDefault: noop});
+  f.events.get("pointerup")({type: "pointerup", button: 0, clientX: 320, clientY: 240, ctrlKey: false, preventDefault: noop});
+  f.events.get("keydown")({type: "keydown", code: "Enter", key: "Enter", ctrlKey: false, preventDefault: noop});
+  f.events.get("keyup")({type: "keyup", code: "Enter", key: "Enter", ctrlKey: false, preventDefault: noop});
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(pointerCalls.length, 2);
+  assert.ok(f.calls.includes("key:13:true"));
+  assert.ok(f.calls.includes("key:13:false"));
+
+  await session.close();
 });

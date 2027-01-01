@@ -58,8 +58,36 @@ export async function create(options) {
   };
   const pressed = new Set();
   const buttons = new Set();
+  const suppressedKeys = new Set();
+  const suppressedButtons = new Set();
+  let ioReadDepth = 0, ioStallStart = 0, inStep = false, stepIoStallMs = 0;
+  const isIoBusy = () => ioReadDepth > 0;
+  const trackedReadFile = typeof options.readFile === "function"
+    ? (path, offset, length) => {
+        const result = options.readFile(path, offset, length);
+        if (result && typeof result.then === "function") {
+          if (ioReadDepth === 0) ioStallStart = nowMs();
+          ioReadDepth += 1;
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (ioReadDepth === 0) return;
+            ioReadDepth -= 1;
+            if (ioReadDepth === 0) {
+              const delta = Math.max(0, nowMs() - ioStallStart);
+              if (inStep) stepIoStallMs += delta;
+            }
+          };
+          return Promise.resolve(result).finally(finish);
+        }
+        return result;
+      }
+    : options.readFile;
   let position = {x: 0, y: 0};
   const releaseInput = async () => {
+    suppressedKeys.clear();
+    suppressedButtons.clear();
     try {
       for (const key of pressed) await game?.key(key, false);
       for (const button of buttons) await game?.pointer(position.x, position.y, button, false);
@@ -124,7 +152,7 @@ export async function create(options) {
     const overlayFontPath = typeof options.overlayFontPath === "string" && options.overlayFontPath.trim().length > 0
       ? options.overlayFontPath.trim()
       : null;
-    const view = projectView(files, isSiglus ? language : "original", options.readFile, overlayRoots);
+    const view = projectView(files, isSiglus ? language : "original", trackedReadFile, overlayRoots);
     if (isSiglus && !view.exists("key.toml")) {
       let config = "override_string_encryption = \"mdl\"\n";
       const gameexeDat = [
@@ -247,6 +275,18 @@ export async function create(options) {
     };
     const move = event => {
       reconcileModifiers(event);
+      if (event.type === "pointermove") {
+        if (isIoBusy()) return;
+      } else if (event.type === "pointerdown") {
+        if (isIoBusy()) {
+          suppressedButtons.add(event.button);
+          return;
+        }
+        suppressedButtons.delete(event.button);
+      } else if (event.type === "pointerup") {
+        if (suppressedButtons.delete(event.button)) return;
+        if (isIoBusy() && !buttons.has(event.button)) return;
+      }
       const rect = canvas.getBoundingClientRect();
       position = {x: (event.clientX - rect.left) * canvas.width / Math.max(1, rect.width),
         y: (event.clientY - rect.top) * canvas.height / Math.max(1, rect.height)};
@@ -267,6 +307,10 @@ export async function create(options) {
     listen(canvas, "contextmenu", event => event.preventDefault());
     listen(canvas, "wheel", event => {
       reconcileModifiers(event);
+      if (isIoBusy()) {
+        event.preventDefault();
+        return;
+      }
       const delta = Math.sign(event.deltaY);
       input(() => game.wheel(delta));
       event.preventDefault();
@@ -276,13 +320,32 @@ export async function create(options) {
       reconcileModifiers(event);
       const code = keyCode(event.code);
       const down = event.type === "keydown", text = event.key;
+      if (down) {
+        void audio.resume().catch(onFailure);
+        if (isIoBusy()) {
+          if (code !== null) {
+            if (!pressed.has(code)) suppressedKeys.add(code);
+            event.preventDefault();
+          }
+          return;
+        }
+        if (code !== null) suppressedKeys.delete(code);
+      } else {
+        if (code !== null && suppressedKeys.delete(code)) {
+          event.preventDefault();
+          return;
+        }
+        if (isIoBusy() && (code === null || !pressed.has(code))) {
+          if (code !== null) event.preventDefault();
+          return;
+        }
+      }
       if (down && event.repeat && code !== null && pressed.has(code)) {
         event.preventDefault();
         return;
       }
       if (code !== null) {input(() => game.key(code, down)); if (down) pressed.add(code); else pressed.delete(code); event.preventDefault();}
       if (down && text.length === 1 && !event.ctrlKey && !event.metaKey) input(() => game.text(text));
-      if (event.type === "keydown") void audio.resume().catch(onFailure);
     };
     listen(window, "keydown", key); listen(window, "keyup", key); listen(window, "blur", () => input(releaseInput));
     if (typeof document !== "undefined") {
@@ -298,7 +361,18 @@ export async function create(options) {
       return dt;
     };
     const runStep = async dt => {
-      const exited = await game.step(dt);
+      inStep = true;
+      stepIoStallMs = 0;
+      let exited = false;
+      try {
+        exited = await game.step(dt);
+      } finally {
+        inStep = false;
+        if (stepIoStallMs > 0 && lastFrameAt !== null) {
+          lastFrameAt = Math.min(nowMs(), lastFrameAt + stepIoStallMs);
+        }
+        stepIoStallMs = 0;
+      }
       if (!stopped) {
         present();
         refreshProgress();
